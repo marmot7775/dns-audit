@@ -89,6 +89,59 @@ def test_lookup_ns_falls_back_to_the_parent_zone():
     assert resolver.asked == ["mail.example.com", "example.com"]
 
 
+def test_lookup_zone_names_where_the_nameservers_were_found():
+    resolver = _FakeResolver({"example.com": ["a.ns.cloudflare.com."]})
+    assert dns_hosts.lookup_zone("example.com", resolver) == ("example.com", ["a.ns.cloudflare.com"])
+    assert dns_hosts.lookup_zone("a.b.example.com", resolver) == (
+        "example.com", ["a.ns.cloudflare.com"])
+    assert resolver.asked[-3:] == ["a.b.example.com", "b.example.com", "example.com"]
+    assert dns_hosts.lookup_zone("example.org", resolver) == ("", [])
+
+
+def test_a_subdomain_in_its_parents_zone_gets_names_relative_to_the_parent():
+    """Read against the parent zone, "@" is the parent and a bare `_dmarc` is the
+    parent's DMARC record. The rule keeps the subdomain's labels and names the zone."""
+    ns = ["dana.ns.cloudflare.com", "rob.ns.cloudflare.com"]
+    tip = dns_host_block("shop.parent.test", ns, "parent.test")["name_tip"]
+    assert tip == ("`shop.parent.test` sits inside the `parent.test` zone, so that is the "
+                   "domain to select. Enter each name without `parent.test` on the end "
+                   "(`_dmarc.shop`, not `_dmarc.shop.parent.test`). For `shop.parent.test` "
+                   "itself, enter `shop`.")
+    assert "@" not in tip and "`_dmarc`" not in tip
+    deep = dns_host_block("a.shop.parent.test", ns, "parent.test")["name_tip"]
+    assert "`_dmarc.a.shop`" in deep and "enter `a.shop`" in deep
+    # A name with its own NS record is its own zone: the apex wording stays.
+    for zone in ("", "shop.parent.test", "Shop.Parent.Test."):
+        own = dns_host_block("shop.parent.test", ns, zone)["name_tip"]
+        assert own.endswith("For the domain itself, use @."), zone
+    # A zone that is not above the name is ignored, never used to cut the name.
+    assert dns_host_block("shop.parent.test", ns, "other.test")["name_tip"].endswith("use @.")
+
+
+def test_a_subdomain_audit_words_the_tip_for_the_parent_zone():
+    from conftest import FakeZone, fake_dns
+    import audit_engine
+
+    zone = FakeZone({
+        "parent.test": {"NS": ["dana.ns.cloudflare.com", "rob.ns.cloudflare.com"],
+                        "TXT": ["v=spf1 -all"], "A": ["203.0.113.10"]},
+        "_dmarc.parent.test": {"TXT": ["v=DMARC1; p=reject; rua=mailto:d@parent.test"]},
+        "shop.parent.test": {"MX": [(10, "mail.shop.parent.test")], "A": ["203.0.113.11"]},
+        "mail.shop.parent.test": {"A": ["203.0.113.12"]},
+    })
+    with fake_dns(zone):
+        sub = audit_engine.run_full_audit("shop.parent.test", scope="complete")
+        apex = audit_engine.run_full_audit("parent.test", scope="complete")
+    assert sub["dns_host"]["name"] == "Cloudflare"
+    tip = sub["dns_host"]["name_tip"]
+    assert "`_dmarc.shop`, not `_dmarc.shop.parent.test`" in tip and "@" not in tip
+    # Every record the plan asks for is under the audited name, so the rule covers it.
+    hosts = [e["host"] for e in sub["security_roadmap"]["change_set"]["entries"] if e["op"] != "file"]
+    assert hosts and all(h == "shop.parent.test" or h.endswith(".shop.parent.test") for h in hosts), hosts
+    assert apex["dns_host"]["name_tip"] == ("Enter the name without your domain (`_dmarc`, not "
+                                            "`_dmarc.parent.test`). For the domain itself, use @.")
+
+
 def test_lookup_ns_stops_before_a_top_level_domain():
     resolver = _FakeResolver({})
     assert dns_hosts.lookup_ns("example.com", resolver) == []
@@ -98,7 +151,7 @@ def test_lookup_ns_stops_before_a_top_level_domain():
 def test_audit_engine_reuses_the_nameserver_check(monkeypatch):
     import audit_engine
 
-    monkeypatch.setattr(audit_engine, "lookup_ns",
+    monkeypatch.setattr(audit_engine, "lookup_zone",
                         lambda *a, **k: pytest.fail("asked NS again"))
     raw = {"nameservers": {"nameservers": [{"hostname": "x.ns.cloudflare.com"}]}}
     assert audit_engine._dns_host("example.com", raw)["name"] == "Cloudflare"
@@ -110,7 +163,7 @@ def test_audit_engine_dns_host_failure_is_none(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("no network")
 
-    monkeypatch.setattr(audit_engine, "lookup_ns", boom)
+    monkeypatch.setattr(audit_engine, "lookup_zone", boom)
     assert audit_engine._dns_host("example.com", {}) is None
 
 

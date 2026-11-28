@@ -413,7 +413,7 @@ def _should_include(check_key, scope_set):
 # Backed by the shared plain answer cache. A single complete audit used to
 # re-issue about 35 identical queries because nothing anywhere cached.
 from dns_tools import get_resolver as _get_resolver, lookup_ttl as _lookup_ttl
-from dns_hosts import dns_host_block, lookup_ns
+from dns_hosts import dns_host_block, lookup_zone
 
 
 def _get_dnssec_resolver(timeout: float = 8.0):
@@ -6063,7 +6063,11 @@ def _dns_host(domain: str, raw_results: Dict) -> Optional[Dict]:
     try:
         ns = [n.get("hostname", "") for n in
               (raw_results.get("nameservers") or {}).get("nameservers") or []]
-        return dns_host_block(domain, ns or lookup_ns(domain, _get_resolver(4.0)))
+        if ns:
+            # The name has its own NS record, so it is the zone.
+            return dns_host_block(domain, ns)
+        zone, ns = lookup_zone(domain, _get_resolver(4.0))
+        return dns_host_block(domain, ns, zone)
     except Exception:
         return None
 
