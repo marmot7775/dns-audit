@@ -4502,17 +4502,20 @@ def retry_ct_card(domain: str) -> Dict[str, Any]:
     result first. CAA is read so the card can still compare certificates
     with the CAs the domain allows.
     """
+    # CAA is read on every call, a cached certificate list included: the
+    # list is kept for a day and the CAA record may have changed since.
+    try:
+        caa = _raw_check_caa(domain)
+    except Exception:
+        caa = {}
     raw = _get_cached_ct(domain)
     if raw is None:
-        try:
-            caa = _raw_check_caa(domain)
-        except Exception:
-            caa = {}
         raw = _raw_check_ct_uncached(domain, {"caa": caa})
         if not raw.get("unavailable_reason"):
             _set_cached_ct(domain, raw)
             with _ct_cache_lock:
                 _ct_timeout_cache.pop(domain, None)
+    raw = _ct_compare_with_caa(raw, caa)
     card = transform_ct(raw, domain)
     attach_what_this_is([card])
     return card
@@ -4570,6 +4573,150 @@ def _ct_renewed(cert: Dict[str, Any], not_after: datetime,
         any(end > not_after and _ct_name_covered(name, covered) for end, covered in later)
         for name in names
     )
+
+
+# CAA issuer domains and the certificate issuer names each one covers. A CA
+# is named in CAA by a domain (RFC 8659 section 4.2) and in a certificate by
+# an Organization and a CN, and the two share no text for most current
+# intermediates (letsencrypt.org issues as "O=Let's Encrypt, CN=R11"), so the
+# comparison needs this table. Each entry: (CAA issuer domains, lowercase
+# markers looked for in the certificate's issuer DN).
+_CT_CA_GROUPS: List[Tuple[frozenset, Tuple[str, ...]]] = [
+    (frozenset({"letsencrypt.org"}),
+     ("let's encrypt", "internet security research group")),
+    (frozenset({"pki.goog"}), ("google trust services",)),
+    (frozenset({"sectigo.com", "comodoca.com", "comodo.com", "usertrust.com",
+                "trust-provider.com"}),
+     ("sectigo", "comodo", "usertrust", "zerossl")),
+    (frozenset({"amazon.com", "amazontrust.com", "awstrust.com", "amazonaws.com",
+                "aws.amazon.com"}),
+     ("amazon",)),
+    (frozenset({"digicert.com", "www.digicert.com", "digicert.ne.jp",
+                "cybertrust.ne.jp", "symantec.com", "thawte.com", "geotrust.com",
+                "rapidssl.com", "quovadisglobal.com", "digitalcertvalidation.com"}),
+     ("digicert", "geotrust", "thawte", "rapidssl", "quovadis")),
+    (frozenset({"godaddy.com", "starfieldtech.com"}),
+     ("godaddy", "go daddy", "starfield")),
+    (frozenset({"globalsign.com"}), ("globalsign", "alphassl")),
+    (frozenset({"entrust.net", "affirmtrust.com"}), ("entrust", "affirmtrust")),
+    (frozenset({"buypass.com", "buypass.no"}), ("buypass",)),
+    (frozenset({"ssl.com"}), ("ssl.com", "ssl corp")),
+    (frozenset({"certum.pl"}), ("certum", "asseco", "unizeto")),
+    (frozenset({"microsoft.com"}), ("microsoft",)),
+    (frozenset({"identrust.com"}), ("identrust",)),
+    (frozenset({"actalis.it"}), ("actalis",)),
+    (frozenset({"harica.gr"}), ("harica", "hellenic academic")),
+]
+
+
+def _ct_issuer_group(issuer_dn: str) -> Optional[int]:
+    """Index in _CT_CA_GROUPS of the CA a certificate issuer DN belongs to."""
+    dn = (issuer_dn or "").lower()
+    for idx, (_domains, markers) in enumerate(_CT_CA_GROUPS):
+        if any(m in dn for m in markers):
+            return idx
+    return None
+
+
+def _ct_caa_group(caa_domain: str) -> Optional[int]:
+    """Index in _CT_CA_GROUPS of the CA a CAA issuer domain names."""
+    for idx, (domains, _markers) in enumerate(_CT_CA_GROUPS):
+        if caa_domain in domains:
+            return idx
+    return None
+
+
+def _ct_compare_with_caa(ct: Dict[str, Any], raw_caa: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The CT result with its issuers held against the CAs CAA allows.
+
+    Returns a copy, so a cached CT result is never changed, and replaces any
+    earlier comparison: the certificate list is cached for a day, while the
+    CAA record it is compared with is read on every audit.
+
+    An issuer is a mismatch only when this audit knows which CA it is, knows
+    every CA the record names, and the two do not meet. A pair it cannot
+    place either way is reported as not matched, never as a mismatch.
+    """
+    if not isinstance(ct, dict) or ct.get("unavailable_reason") or ct.get("status") == "unavailable":
+        return ct
+    result = dict(ct)
+    issues = [i for i in (ct.get("issues") or []) if not i.get("caa_comparison")]
+    mismatches: List[Dict[str, Any]] = []
+    unmatched: List[Dict[str, Any]] = []
+
+    raw_caa = raw_caa if isinstance(raw_caa, dict) else {}
+    # issuewild governs wildcard certificates (RFC 8659 section 4.3), and the
+    # issuer list here does not say which certificates were wildcards, so a
+    # CA named in either property counts as allowed.
+    allowed: List[str] = []
+    if not raw_caa.get("lookup_failed"):
+        for ca in list(raw_caa.get("authorized_cas") or []) + list(raw_caa.get("wildcard_cas") or []):
+            ca = str(ca).lower().strip().strip('"').rstrip(".")
+            if ca and ca not in allowed:
+                allowed.append(ca)
+
+    issuer_dns = result.get("issuer_dns") or {}
+    if allowed:
+        allowed_groups = {_ct_caa_group(ca) for ca in allowed}
+        every_caa_known = None not in allowed_groups
+        for issuer_info in result.get("issuers") or []:
+            name = issuer_info.get("name") or ""
+            dn = (issuer_dns.get(name) or name).lower()
+            group = _ct_issuer_group(dn)
+            matched = group is not None and group in allowed_groups
+            if not matched:
+                for ca in allowed:
+                    # The CAA domain itself, or its registrable label, in
+                    # the issuer's name: digicert.com and "DigiCert Inc".
+                    labels = ca.split(".")
+                    label = labels[-2] if len(labels) >= 2 else labels[0]
+                    if ca in dn or (len(label) >= 4 and label in dn):
+                        matched = True
+                        break
+            if matched:
+                continue
+            entry = {"cert_issuer": name, "caa_allows": list(allowed)}
+            if group is not None and every_caa_known:
+                mismatches.append(entry)
+            else:
+                unmatched.append(entry)
+
+    caa_issues = []
+    for mm in mismatches:
+        caa_issues.append({
+            "severity": "warning",
+            "issue": f"Certificate from {mm['cert_issuer']} not in CAA",
+            "plain_english": (
+                f"CT logs show certificates issued by {mm['cert_issuer']}, but CAA only allows: "
+                f"{', '.join(mm['caa_allows'])}. "
+                "These may be older certs issued before CAA was configured, or certs for a "
+                "subdomain that publishes its own CAA record."
+            ),
+            "fix": "Verify these certificates are expected. Update CAA to include this issuer or revoke unauthorized certs.",
+            "caa_comparison": True,
+        })
+    for um in unmatched:
+        caa_issues.append({
+            "severity": "info",
+            "issue": f"Could not match {um['cert_issuer']} to a CAA entry",
+            "plain_english": (
+                f"CT logs show certificates issued by {um['cert_issuer']}. This audit cannot tell "
+                f"whether that issuer belongs to a CA the CAA record allows "
+                f"({', '.join(um['caa_allows'])}), so it was not compared. Check it by hand."
+            ),
+            "fix": None,
+            "caa_comparison": True,
+        })
+
+    result["caa_mismatches"] = mismatches
+    result["caa_unmatched"] = unmatched
+    result["issues"] = caa_issues + issues
+    if any(i.get("severity") == "warning" for i in result["issues"]):
+        result["status"] = "warning"
+    elif result.get("status") == "warning":
+        # The warning came from a comparison that no longer holds.
+        result["status"] = "ok" if result.get("active_certs") else "info"
+    return result
 
 
 def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str, Any]:
@@ -4778,6 +4925,9 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
 
     # Analyze certs
     issuer_counts: Dict[Any, int] = {}
+    # Short name to the full issuer DN: the CAA comparison reads the
+    # Organization, which the short name (the CN) leaves out.
+    issuer_dns: Dict[Any, str] = {}
     active_count = 0
     wildcards = []
     expiring_soon = []
@@ -4806,6 +4956,7 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
                 issuer_short = part[2:]
 
         issuer_counts[issuer_short] = issuer_counts.get(issuer_short, 0) + 1
+        issuer_dns.setdefault(issuer_short, issuer_name)
 
         # Parse dates
         not_after_str = cert.get("not_after")
@@ -4884,6 +5035,8 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
         reverse=True,
     )
 
+    result["issuer_dns"] = issuer_dns
+
     # Deduplicate wildcards by common_name
     seen_wc = set()
     unique_wc = []
@@ -4897,60 +5050,6 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
     result["expired_recent"] = expired_recent[:10]
     result["subdomains_found"] = sorted(subdomains)[:50]
 
-    # CAA mismatch analysis
-    raw_caa = raw_results.get("caa", {})
-    authorized_cas = raw_caa.get("authorized_cas", [])
-    if authorized_cas:
-        # Normalize CA names for comparison
-        caa_normalized = set()
-        for ca in authorized_cas:
-            caa_normalized.add(ca.lower().strip().strip('"'))
-
-        # Check if any cert issuers don't match CAA
-        for issuer_info in result["issuers"]:
-            issuer_lower = issuer_info["name"].lower()
-            # Check if any CAA entry is a substring of the issuer (or vice versa)
-            matched = False
-            for caa_ca in caa_normalized:
-                if caa_ca in issuer_lower or issuer_lower in caa_ca:
-                    matched = True
-                    break
-                # Common mappings
-                if caa_ca == "letsencrypt.org" and "let's encrypt" in issuer_lower:
-                    matched = True
-                    break
-                if caa_ca == "digicert.com" and "digicert" in issuer_lower:
-                    matched = True
-                    break
-                if caa_ca == "sectigo.com" and ("sectigo" in issuer_lower or "comodo" in issuer_lower):
-                    matched = True
-                    break
-                if caa_ca == "pki.goog" and "google" in issuer_lower:
-                    matched = True
-                    break
-                if caa_ca == "amazon.com" and "amazon" in issuer_lower:
-                    matched = True
-                    break
-                if caa_ca == "comodoca.com" and ("comodo" in issuer_lower or "sectigo" in issuer_lower):
-                    matched = True
-                    break
-            if not matched:
-                result["caa_mismatches"].append({
-                    "cert_issuer": issuer_info["name"],
-                    "caa_allows": authorized_cas,
-                })
-
-    # Set status based on findings
-    if result["caa_mismatches"]:
-        result["status"] = "warning"
-        for mm in result["caa_mismatches"]:
-            _add_issue(
-                "warning",
-                f"Certificate from {mm['cert_issuer']} not in CAA",
-                f"CT logs show certificates issued by {mm['cert_issuer']}, but CAA only allows: {', '.join(mm['caa_allows'])}. "
-                "These may be older certs issued before CAA was configured.",
-                "Verify these certificates are expected. Update CAA to include this issuer or revoke unauthorized certs.",
-            )
     if expiring_soon:
         result["status"] = "warning"
         _add_issue(
@@ -4964,7 +5063,7 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
     if result["status"] == "info" and active_count > 0:
         result["status"] = "ok"
 
-    return result
+    return _ct_compare_with_caa(result, raw_results.get("caa"))
 
 
 # ============================================================
@@ -6316,6 +6415,17 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                     raw_results["dkim"] = {"found_selectors": [], "tested_count": 0, "timed_out": True}
                 _p2_cards[key] = _timeout_card(label)
                 _notify(label)
+
+    # The CT check runs beside the CAA check, so it cannot read CAA's answer
+    # while it runs, and its certificate list may come from a day-old cache.
+    # The comparison is made here, from this audit's CAA result. With no CAA
+    # result (timed out, failed) nothing is compared.
+    if "ct" in _p2_transforms and isinstance(raw_results.get("ct"), dict):
+        try:
+            raw_results["ct"] = _ct_compare_with_caa(raw_results["ct"], raw_results.get("caa"))
+            _p2_cards["ct"] = _p2_transforms["ct"](raw_results["ct"])
+        except Exception:
+            log.warning("CT against CAA comparison failed", exc_info=True)
 
     # --- Sender map (Sendermap) ---
     # After Phase 2, so the map reads the answers the checks cached, and
