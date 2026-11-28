@@ -3635,6 +3635,13 @@ def _caa_tree(domain: str) -> List[str]:
     return names
 
 
+# RFC 8659 section 4.2: issuer-domain-name = label *("." label), where
+# label = (ALPHA / DIGIT) *( *("-") (ALPHA / DIGIT)).
+_CAA_ISSUER_DOMAIN = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$"
+)
+
+
 def _raw_check_caa(domain: str) -> Dict[str, Any]:
     """Check CAA (Certification Authority Authorization) records.
 
@@ -3654,6 +3661,10 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
         "authorized_cas": [],
         "wildcard_cas": [],
         "iodef_destinations": [],
+        # issue and issuewild values whose issuer is not a domain name, and
+        # iodef values that are not a URL. Neither is listed as configured.
+        "invalid_issuers": [],
+        "invalid_iodef": [],
         "caa_source": None,
         "inherited": False,
         "issues": [],
@@ -3667,6 +3678,20 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
             "plain_english": plain_english,
             "fix": fix,
         })
+
+    def _invalid_issuer(tag, ca_name):
+        result["invalid_issuers"].append({"tag": tag, "value": ca_name})
+        _add_issue(
+            "error",
+            f"CAA {tag} value is not a domain name: {ca_name}",
+            f"The {tag} record names \"{ca_name}\" as the issuer. RFC 8659 section 4.2 wants "
+            "the Certificate Authority's domain name and nothing else, for example "
+            "letsencrypt.org with no https:// and no trailing dot. This value matches no "
+            "Certificate Authority, so the record authorizes nobody, and with no other "
+            f"{tag} record that does, the next certificate request or renewal is refused.",
+            f"Replace the value with the domain name your Certificate Authority documents "
+            f'for CAA, e.g. 0 {tag} "letsencrypt.org".',
+        )
 
     resolver = _get_resolver()
     _queried = (domain or "").lower().rstrip(".")
@@ -3733,17 +3758,40 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
                 if value and value != ";":
                     # Extract CA name (strip any parameters after ;)
                     ca_name = value.split(";")[0].strip()
-                    if ca_name:
+                    if ca_name and not _CAA_ISSUER_DOMAIN.match(ca_name):
+                        _invalid_issuer(tag_l, ca_name)
+                    elif ca_name:
                         result["authorized_cas"].append(ca_name)
             elif tag_l == "issuewild":
                 result["has_issuewild"] = True
                 if value and value != ";":
                     ca_name = value.split(";")[0].strip()
-                    if ca_name:
+                    if ca_name and not _CAA_ISSUER_DOMAIN.match(ca_name):
+                        _invalid_issuer(tag_l, ca_name)
+                    elif ca_name:
                         result["wildcard_cas"].append(ca_name)
             elif tag_l == "iodef":
-                result["has_iodef"] = True
-                result["iodef_destinations"].append(value)
+                # RFC 8659 section 4.4: iodef takes a URL, and the scheme
+                # picks the reporting method. A bare address or hostname
+                # names no method, so no report is sent.
+                if value.strip().lower().startswith(("mailto:", "http:", "https:")):
+                    result["has_iodef"] = True
+                    result["iodef_destinations"].append(value)
+                else:
+                    result["invalid_iodef"].append(value)
+                    _iodef_fix = (
+                        f'0 iodef "mailto:{value.strip()}"'
+                        if "@" in value and " " not in value.strip()
+                        else f'0 iodef "mailto:security@{domain}"'
+                    )
+                    _add_issue(
+                        "warning",
+                        f"CAA iodef value is not a URL: {value}",
+                        f"The iodef record's value is \"{value}\". RFC 8659 section 4.4 wants a URL "
+                        "that starts with mailto:, http: or https:. Without one a Certificate "
+                        "Authority has no way to send a violation report, so none arrives.",
+                        f"Replace the iodef record with one that carries a URL, for example {_iodef_fix}.",
+                    )
 
             # Check for unknown critical flags
             if flags & 0x80:  # Issuer Critical flag
@@ -3752,15 +3800,18 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
                         "warning",
                         f"Unknown critical CAA tag: {tag}",
                         f"The tag '{tag}' has the critical flag set but is not a standard CAA tag. "
-                        "CAs that do not understand this tag must refuse to issue certificates.",
-                        "Verify this tag is intentional. Standard tags are: issue, issuewild, iodef.",
+                        "CAs that do not understand this tag must refuse to issue certificates "
+                        "(RFC 8659 section 4.1), whatever the issue records allow.",
+                        f"Remove the {tag} record, or publish it with flag 0 instead of {flags}, unless "
+                        "your Certificate Authority documents this tag. Standard tags are: issue, issuewild, iodef.",
                     )
 
         result["records"] = raw_records
         result["record_count"] = len(raw_records)
 
         # Validation checks
-        if result["has_issue"] and not result["authorized_cas"]:
+        if (result["has_issue"] and not result["authorized_cas"]
+                and not any(i["tag"] == "issue" for i in result["invalid_issuers"])):
             # issue ";" means no CA is authorized -- intentional lockdown
             _add_issue(
                 "info",
@@ -3801,7 +3852,7 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
                 'Add a CAA record: 0 issuewild "yourca.com" or 0 issuewild ";" to block wildcard issuance.',
             )
 
-        if result["has_issue"] and not result["has_iodef"]:
+        if result["has_issue"] and not result["has_iodef"] and not result["invalid_iodef"]:
             _add_issue(
                 "info",
                 "No CAA violation reporting (iodef)",

@@ -9367,13 +9367,13 @@ def transform_caa(raw: Dict, domain: str) -> Dict:
     if authorized_cas:
         for ca in authorized_cas:
             details.append({"type": "good", "text": f"Authorized CA: {ca}"})
-    elif has_issue:
+    elif has_issue and not any(i.get("tag") == "issue" for i in raw.get("invalid_issuers") or []):
         details.append({"type": "info", "text": "Certificate issuance restricted (issue \";\")"})
 
     if wildcard_cas:
         for ca in wildcard_cas:
             details.append({"type": "good", "text": f"Wildcard CA: {ca}"})
-    elif has_issuewild:
+    elif has_issuewild and not any(i.get("tag") == "issuewild" for i in raw.get("invalid_issuers") or []):
         details.append({"type": "info", "text": "Wildcard issuance blocked (issuewild \";\")"})
 
     if has_iodef:
@@ -9400,9 +9400,22 @@ def transform_caa(raw: Dict, domain: str) -> Dict:
     else:
         verdict = "Certificate issuance restricted"
 
-    # Status logic
+    # A record that does not do what it was published for leads the verdict.
+    invalid_issuers = raw.get("invalid_issuers") or []
+    critical_unknown = any(
+        str(i.get("issue", "")).startswith("Unknown critical CAA tag") for i in issues
+    )
+    if invalid_issuers:
+        verdict = f"Issuer is not a domain name: {invalid_issuers[0]['value']}"
+    elif critical_unknown:
+        verdict = "A critical tag blocks issuance"
+
+    # Status logic. A warning the check raised (an unknown critical tag, an
+    # iodef value that is not a URL) outranks the presence of an issue tag.
     if any(i.get("severity") == "error" for i in issues):
         status = "fail"
+    elif any(i.get("severity") == "warning" for i in issues):
+        status = "warn"
     elif record_count > 0 and has_issue:
         status = "pass"
 
