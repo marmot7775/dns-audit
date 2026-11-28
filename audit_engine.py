@@ -3036,7 +3036,9 @@ def _probe_dnssec_bogus(domain: str) -> bool:
       - A query (with SOA fallback if A returns NXDOMAIN) sent to a
         strict validating resolver (Quad9 9.9.9.9, DO=1) yields SERVFAIL.
       - The same query sent with CD=1 (checking disabled) to 8.8.4.4
-        yields NOERROR with at least one answer record.
+        yields NOERROR with at least one answer record. When that answer
+        is empty (no A record at the apex), SOA and then NS are tried the
+        same way on both resolvers.
 
     Any other outcome — including timeouts, exceptions, or one resolver
     disagreeing with the other — returns False. The probe fails closed
@@ -3081,7 +3083,25 @@ def _probe_dnssec_bogus(domain: str) -> bool:
         if u is None:
             return False
         u_rcode, u_count = u
-        return u_rcode == dns.rcode.NOERROR and u_count > 0
+        if u_rcode != dns.rcode.NOERROR:
+            return False
+        if u_count > 0:
+            return True
+        # NOERROR with no answer: a mail-only domain has no address record
+        # at its apex. A zone apex always has SOA and NS, so ask for those,
+        # on both paths, before giving up.
+        for qtype in ("SOA", "NS"):
+            if qtype == probe_qtype:
+                continue
+            v = _ask(VALIDATING_NS, qtype, want_dnssec=True, checking_disabled=False)
+            if v is None or v[0] != dns.rcode.SERVFAIL:
+                return False
+            u = _ask(UNVALIDATING_NS, qtype, want_dnssec=False, checking_disabled=True)
+            if u is None or u[0] != dns.rcode.NOERROR:
+                return False
+            if u[1] > 0:
+                return True
+        return False
     except Exception:
         return False
 
@@ -3263,6 +3283,14 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
     # users behind those resolvers.
     if should_probe_bogus and _probe_dnssec_bogus(domain):
         is_bogus = True
+        # A validating resolver answers SERVFAIL for a bogus zone, so the
+        # DNSKEY query above failed for the very reason the probe has now
+        # confirmed. The lookup is no longer unexplained.
+        result.pop("lookup_failed", None)
+        result["issues"] = [
+            i for i in result["issues"]
+            if not (i["issue"].startswith("DNSSEC check error")
+                    or i["issue"] == "DNSSEC check timed out")]
         _add_issue(
             "error",
             "DNSSEC validation failure (BOGUS state)",
@@ -4178,7 +4206,9 @@ def _raw_check_dane(domain: str, raw_results: Dict[str, Any]) -> Dict[str, Any]:
     raw_dnssec = raw_results.get("dnssec")
     if raw_dnssec is None:
         raw_dnssec = _raw_check_dnssec(domain)
-    if raw_dnssec.get("lookup_failed"):
+    if raw_dnssec.get("lookup_failed") or raw_dnssec.get("dnssec_state") == "bogus":
+        # Bogus: has_dnssec is False because the DNSKEY query failed, which
+        # is not the zone being unsigned.
         dnssec_ok = None
     else:
         dnssec_ok = (

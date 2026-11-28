@@ -8885,7 +8885,8 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
     # timeout on both attempts), so has_dnssec=False here is not a real
     # negative answer. Reporting it as "not configured" told a signed and
     # anchored domain it had no DNSSEC, off the back of one failed query.
-    if raw.get("lookup_failed"):
+    # A confirmed bogus zone is a finding, whatever the DNSKEY query did.
+    if raw.get("lookup_failed") and raw.get("dnssec_state") != "bogus":
         return _lookup_unavailable_card("DNSSEC", raw, "DNSSEC records", pill_label="Not confirmed")
 
     has_dnssec = raw.get("has_dnssec", False)
