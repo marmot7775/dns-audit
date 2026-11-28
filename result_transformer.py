@@ -8858,6 +8858,10 @@ def transform_tls_rpt(raw: Dict, domain: str, has_mx: bool = True, non_mail: boo
 
     destinations = raw.get("report_destinations", [])
     verdict = f"Reports to {len(destinations)} destination{'s' if len(destinations) != 1 else ''}"
+    if not destinations:
+        # A record that reaches nobody is not "Reports to 0 destinations".
+        verdict = ("No usable report destination" if raw.get("invalid_destinations")
+                   else "rua lists no destination")
     if raw.get("records_found", 0) > 1:
         verdict = (f"{raw['records_found']} TLS-RPT records published "
                    "(RFC 8460 requires exactly one)")
@@ -8870,6 +8874,13 @@ def transform_tls_rpt(raw: Dict, domain: str, has_mx: bool = True, non_mail: boo
     )
     if destinations:
         explanation += f" Reports are sent to: {_e(', '.join(destinations[:3]))}."
+    else:
+        explanation = (
+            "A TLS-RPT record (<a href=\"https://datatracker.ietf.org/doc/html/rfc8460\" target=\"_blank\" rel=\"noopener\">RFC 8460</a>) "
+            "is published, but its <strong>rua</strong> tag names no address a report can be "
+            "sent to, so sending mail servers send none. Reports that never arrive look "
+            "exactly like having nothing to report."
+        )
 
     details = [_issue_to_detail(i) for i in raw.get("issues", [])]
     if destinations:

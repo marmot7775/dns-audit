@@ -15,7 +15,9 @@ import checks_extra
 from result_transformer import transform_tls_rpt
 
 DOMAIN = "rua-markup.test"
-PAYLOAD = "mailto:<a href=https://evil.test/verify>Click here to verify your DMARC now</a>"
+# No space and an address shape, so the check counts it as a destination and
+# it reaches the explanation: browsers read <a/href=...> as a link too.
+PAYLOAD = "mailto:<a/href=https://evil.test/verify>Click-here-to-verify-your-DMARC-now</a>@evil.test"
 
 
 def test_tls_rpt_rua_markup_is_literal_text_in_the_explanation():
@@ -29,8 +31,8 @@ def test_tls_rpt_rua_markup_is_literal_text_in_the_explanation():
 
     explanation = transform_tls_rpt(raw, DOMAIN)["explanation"]
 
-    assert "<a href=https://evil.test" not in explanation
-    assert ("&lt;a href=https://evil.test/verify&gt;Click here to verify your "
-            "DMARC now&lt;/a&gt;") in explanation
+    assert "<a/href=https://evil.test" not in explanation
+    assert ("&lt;a/href=https://evil.test/verify&gt;Click-here-to-verify-your-"
+            "DMARC-now&lt;/a&gt;") in explanation
     # The card's own RFC link is still markup.
     assert '<a href="https://datatracker.ietf.org/doc/html/rfc8460"' in explanation

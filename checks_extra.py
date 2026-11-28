@@ -821,6 +821,32 @@ def check_mta_sts(domain: str) -> Dict[str, Any]:
 _TLSRPT_VALID_TAGS = {"v", "rua"}
 
 
+def _tls_rpt_uri_problem(uri: str) -> Optional[Tuple[str, str, str]]:
+    """Why one rua URI cannot take a report, as (issue, explanation, fix),
+    or None when it can. The card counts only the URIs this passes."""
+    uri_lower = uri.lower()
+    if uri_lower.startswith("mailto:"):
+        email = uri[7:].split("?", 1)[0]
+        local, _, host = email.partition("@")
+        if (not local or not host or "@" in host
+                # An address with a space or an empty label (a..b, a leading
+                # or trailing dot) is not one mail can be delivered to.
+                or any(c.isspace() for c in email)
+                or any(not label for label in host.split("."))):
+            return (f"Invalid email in rua: '{uri}'",
+                    "Must contain a valid email.", "Fix the email format.")
+        return None
+    if uri_lower.startswith("https:"):
+        # urlparse raises ValueError on input like "https://[bad",
+        # which used to escape the check as an Error card.
+        if not _parses_as_url(uri) or not urlparse(uri).netloc or any(c.isspace() for c in uri):
+            return (f"Invalid HTTPS URI: '{uri}'",
+                    "Must be a valid URL.", "Fix the URL format.")
+        return None
+    return (f"Invalid rua URI scheme: '{uri}'",
+            "Must use mailto: or https:.", "Use mailto: or https:// format.")
+
+
 def _validate_tls_rpt_record(record: str, domain: str = "") -> Tuple[Dict[str, str], List[Dict]]:
     issues = []
     tags = {}
@@ -860,24 +886,17 @@ def _validate_tls_rpt_record(record: str, domain: str = "") -> Tuple[Dict[str, s
             f"Add rua=mailto:tls-reports@{_dom}"))
     else:
         uris = [u.strip() for u in tags["rua"].split(",") if u.strip()]
+        if not uris:
+            # RFC 8460 section 3: tlsrpt-rua = "rua=" tlsrpt-uri *("," tlsrpt-uri),
+            # so at least one URI. An empty value can deliver no report.
+            issues.append(_make_issue("error", "rua lists no destination",
+                "The rua tag is empty. RFC 8460 section 3 requires at least one "
+                "mailto: or https: address in it, so no report can be sent.", "",
+                f"Add a destination: rua=mailto:tls-reports@{_dom}"))
         for uri in uris:
-            uri_lower = uri.lower()
-            if uri_lower.startswith("mailto:"):
-                email = uri[7:]
-                local, _, host = email.partition("@")
-                if not local or not host or "@" in host:
-                    issues.append(_make_issue("error", f"Invalid email in rua: '{uri}'",
-                        "Must contain a valid email.", "", "Fix the email format."))
-            elif uri_lower.startswith("https:"):
-                # urlparse raises ValueError on input like "https://[bad",
-                # which used to escape the check as an Error card.
-                if not _parses_as_url(uri) or not urlparse(uri).netloc:
-                    issues.append(_make_issue("error", f"Invalid HTTPS URI: '{uri}'",
-                        "Must be a valid URL.", "", "Fix the URL format."))
-            else:
-                issues.append(_make_issue("error", f"Invalid rua URI scheme: '{uri}'",
-                    "Must use mailto: or https:.", "",
-                    "Use mailto: or https:// format."))
+            problem = _tls_rpt_uri_problem(uri)
+            if problem:
+                issues.append(_make_issue("error", problem[0], problem[1], "", problem[2]))
 
     return tags, issues
 
@@ -964,7 +983,11 @@ def check_tls_rpt(domain: str) -> Dict[str, Any]:
     result["issues"].extend(tag_issues)
 
     if "rua" in tags:
-        result["report_destinations"] = [u.strip() for u in tags["rua"].split(",") if u.strip()]
+        # Only the destinations a report can reach: one the validation above
+        # rejected is not somewhere reports go.
+        _uris = [u.strip() for u in tags["rua"].split(",") if u.strip()]
+        result["report_destinations"] = [u for u in _uris if not _tls_rpt_uri_problem(u)]
+        result["invalid_destinations"] = [u for u in _uris if _tls_rpt_uri_problem(u)]
 
     # MTA-STS synergy check
     mta_sts_txt = _lookup_txt(f"_mta-sts.{domain}")
