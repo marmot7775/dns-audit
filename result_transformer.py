@@ -8985,11 +8985,22 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
         details.append({"type": "warning", "text": "No DS record at parent zone (chain may not validate)"})
 
     # Show algorithms
+    # No algorithm validators accept: every one is deprecated or rarely
+    # implemented, so they treat the zone as unsigned.
+    no_usable_algo = bool(algorithms) and all(
+        a.get("deprecated") or a.get("unsupported") for a in algorithms)
     for algo in algorithms:
         if algo.get("deprecated"):
             details.append({"type": "error", "text": f"Algorithm {algo['number']}: {algo['name']}"})
         elif algo.get("legacy"):
             details.append({"type": "warning", "text": f"Algorithm {algo['number']}: {algo['name']}"})
+        elif algo.get("unsupported"):
+            details.append({
+                "type": "warning" if no_usable_algo else "info",
+                "text": f"Algorithm {algo['number']}: {algo['name']}. Few resolvers implement it"
+                        + (", and those that do not treat the zone as unsigned"
+                           if no_usable_algo else ""),
+            })
         else:
             details.append({"type": "good", "text": f"Algorithm {algo['number']}: {algo['name']}"})
 
@@ -9000,7 +9011,10 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
             details.append(_issue_to_detail(issue))
 
     # Verdict
-    if algorithms:
+    if no_usable_algo:
+        verdict = ("Signed, but only with an algorithm resolvers do not accept (algorithm "
+                   + ", ".join(str(a["number"]) for a in algorithms) + ")")
+    elif algorithms:
         algo_names = [a["name"].split(" (")[0] for a in algorithms]
         verdict = f"DNS records cryptographically signed ({', '.join(algo_names)})"
     else:
@@ -9008,8 +9022,11 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
 
     # signed_unanchored: DNSKEY published but no DS at parent. Effectively
     # insecure for end users behind validating resolvers, so render with
-    # warn status and a distinct pill — never green.
-    if dnssec_state == "signed_unanchored":
+    # warn status and a distinct pill — never green. Not when a validating
+    # resolver set the AD flag: the chain validated, so a DS record exists
+    # and this audit only failed to fetch it.
+    unanchored = dnssec_state == "signed_unanchored" and not validated_by_resolver
+    if unanchored:
         verdict = "DNSKEY published but unanchored (no DS at parent)"
 
     # Downgrade status if issues exist. AD-bit corroboration keeps the
@@ -9018,7 +9035,7 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
         status = "fail"
     elif chain_valid is False:
         status = "fail"
-    elif dnssec_state == "signed_unanchored":
+    elif unanchored:
         status = "warn"
     elif not has_ds and not validated_by_resolver:
         status = "warn"
@@ -9026,6 +9043,33 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
     fix = _first_fix(issues)
     if not fix and not has_ds and not validated_by_resolver:
         fix = "Add a DS record at your domain registrar to complete the DNSSEC chain of trust."
+    # A pass card carries no fix: the AD flag note's "no action needed" is
+    # already an info line above.
+    if status == "pass":
+        fix = None
+
+    if status == "pass":
+        explanation = (
+            "DNSSEC is on. Resolvers that check signatures can confirm your DNS answers "
+            "were not altered."
+        )
+    elif no_usable_algo or raw.get("ds_digest_unsupported"):
+        explanation = (
+            "The zone is signed, but only with an algorithm or DS digest that resolvers do "
+            "not support or no longer accept. They treat it as unsigned, so it gets none of "
+            "DNSSEC's protection."
+        )
+    elif chain_valid is not False and (has_ds or validated_by_resolver):
+        # The chain validates. What is weak is an algorithm or a digest.
+        explanation = (
+            "DNSSEC is on, but it uses an algorithm or digest that is being retired. "
+            "Resolvers that have already dropped it treat the zone as unsigned."
+        )
+    else:
+        explanation = (
+            "The zone is signed, but resolvers cannot verify it yet, so it gets none of "
+            "DNSSEC's protection."
+        )
 
     result = {
         "name": "DNSSEC",
@@ -9035,19 +9079,13 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
         "configured": True,
         # A DS mismatch or an unanchored signed zone lands here as fail or
         # warn, and gets none of the protection the pass sentence promises.
-        "explanation": (
-            "DNSSEC is on. Resolvers that check signatures can confirm your DNS answers "
-            "were not altered."
-            if status == "pass" else
-            "The zone is signed, but resolvers cannot verify it yet, so it gets none of "
-            "DNSSEC's protection."
-        ),
+        "explanation": explanation,
         "details": details,
         "fix": fix,
         "fix_records": None,
         "ttl_info": format_ttl(raw.get("ttl")),
     }
-    if dnssec_state == "signed_unanchored":
+    if unanchored:
         result["pill_label"] = "Signed but unanchored"
     return result
 
