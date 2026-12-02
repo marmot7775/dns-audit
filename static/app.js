@@ -556,6 +556,11 @@ async function runAudit(domain) {
     let streamUrl = `${API_BASE}/audit/stream?domain=${encodeURIComponent(domain)}`;
     if (selectorVal) streamUrl += `&selector=${encodeURIComponent(selectorVal)}`;
     if (currentScope && currentScope !== 'complete') streamUrl += `&scope=${encodeURIComponent(currentScope)}`;
+    // Running the audit already on the page again is a rerun: ask the server
+    // for a new run, not its saved result from before a DNS change.
+    const rerun = !!lastAuditData && lastAuditData.domain === domain
+        && _resultScope(lastAuditData) === (currentScope || 'complete');
+    if (rerun) streamUrl += '&fresh=1';
 
     try {
         resetIdleTimer();
@@ -637,6 +642,7 @@ async function runAudit(domain) {
             let auditUrl = `${API_BASE}/audit?domain=${encodeURIComponent(domain)}`;
             if (selectorVal) auditUrl += `&selector=${encodeURIComponent(selectorVal)}`;
             if (currentScope && currentScope !== 'complete') auditUrl += `&scope=${encodeURIComponent(currentScope)}`;
+            if (rerun) auditUrl += '&fresh=1';
             const resp = await fetch(auditUrl, { signal });
             if (!resp.ok) {
                 const fallbackErr = await resp.json().catch(() => ({}));
@@ -883,7 +889,23 @@ function renderResults(data, selector = '') {
     const now = (auditedAt && !isNaN(auditedAt)) ? auditedAt : new Date();
     const tsText = now.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
         + ' ' + now.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
-    document.getElementById('result-timestamp').textContent = `${tsText}  \u00b7  ${auditDuration}s`;
+    const tsEl = document.getElementById('result-timestamp');
+    tsEl.textContent = `${tsText}  \u00b7  ${auditDuration}s`;
+    // A result the server answered from memory says so and offers a new run.
+    if (data._cached || data.cached) {
+        const mins = Math.max(0, Math.round((Date.now() - now.getTime()) / 60000));
+        const age = mins < 1 ? 'under a minute' : (mins === 1 ? '1 minute' : `${mins} minutes`);
+        const note = document.createElement('span');
+        note.className = 'audit-cached-note';
+        note.append(`  \u00b7  Saved result from ${age} ago. `);
+        const again = document.createElement('button');
+        again.type = 'button';
+        again.className = 'rtc-rerun';
+        again.textContent = 'Run it again';
+        again.addEventListener('click', () => runAudit(data.domain));
+        note.append(again);
+        tsEl.append(note);
+    }
 
     // Prompt 2: Record to recent audits in localStorage
     _recordRecentAudit(data.domain);
@@ -1553,6 +1575,8 @@ async function retryCt(data, automatic) {
         const fresh = createResultCard(card, [...document.querySelectorAll('.result-card')].indexOf(old));
         old.replaceWith(fresh);
         refreshStatusCounts(data);
+        // The summary and plan were built before this answer came in.
+        if (card.status === 'warn' || card.status === 'fail') _ctRetryNote(_ctCardEl(), '<p class="ct-retry-text">Checked just now. The summary and plan above were written before this answer. Run the audit again to bring it in.</p>');
         showToast('Certificate Transparency checked');
         return;
     }

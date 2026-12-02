@@ -767,11 +767,42 @@ def _check_rate_limit(client_ip: str) -> bool:
 _cache: dict = {}
 _cache_lock = threading.Lock()
 
+# One number for two rules. A result whose essential lookups did not complete
+# is kept this long, not CACHE_TTL, so "Run the audit again" is not answered
+# with the same Not checked cards for five minutes. And a rerun the visitor
+# asks for (fresh=1) gets a new audit once the cached result is this old.
+# Younger than this, the cached result is served and marked cached, so the
+# flag cannot be used to audit one domain over and over; every such request
+# still spends a rate limit slot and takes a concurrency slot like any other.
+CACHE_SHORT_TTL = 30
 
-def _get_cached(cache_key: str) -> Optional[dict]:
+# The cards the summary is built on. One of these Not checked means the
+# result says little; an optional lookup that did not answer (Certificate
+# Transparency is the usual one) does not shorten the cache.
+_ESSENTIAL_CARDS = {"DMARC", "SPF", "DKIM", "MX Records", "Nameservers"}
+
+
+def _result_is_incomplete(result: dict) -> bool:
+    # "not_enumerable" is DKIM with no selector found: the lookups finished
+    # and a rerun would say the same, so it is not incomplete.
+    return any(c.get("name") in _ESSENTIAL_CARDS and c.get("status") == "unavailable"
+               and c.get("unavailable_kind") != "not_enumerable"
+               for c in result.get("checks") or [])
+
+
+def _get_cached(cache_key: str, fresh: bool = False) -> Optional[dict]:
+    """The cached result, or None.
+
+    fresh is the visitor asking for a rerun: an entry at least
+    CACHE_SHORT_TTL old is passed over (and left for other readers until the
+    new result replaces it), a younger one is served.
+    """
     with _cache_lock:
         entry = _cache.get(cache_key)
-        if entry and (time.time() - entry["ts"]) < CACHE_TTL:
+        age = time.time() - entry["ts"] if entry else 0
+        if entry and age < entry.get("ttl", CACHE_TTL):
+            if fresh and age >= CACHE_SHORT_TTL:
+                return None
             return entry["data"]
         # Expired -- clean up
         if entry:
@@ -779,9 +810,31 @@ def _get_cached(cache_key: str) -> Optional[dict]:
     return None
 
 
-def _set_cached(cache_key: str, data: dict):
+def _store_result(cache_key: str, result: dict) -> None:
+    """Cache a finished audit. An error is never cached (it may be
+    transient), and an incomplete result only briefly."""
+    if not isinstance(result, dict) or result.get("error"):
+        return
+    _set_cached(cache_key, result,
+                ttl=CACHE_SHORT_TTL if _result_is_incomplete(result) else CACHE_TTL)
+
+
+def _drop_cached_ct_unavailable(domain: str) -> None:
+    """Forget this domain's cached audits whose Certificate Transparency card
+    is Not checked. Called once a retry has an answer, so a reload and the
+    PDF run again (the answer is in the engine's CT cache) and agree with
+    the page, summary and plan included."""
     with _cache_lock:
-        _cache[cache_key] = {"data": data, "ts": time.time()}
+        for key in [k for k in _cache if k.startswith(domain + ":")]:
+            checks = _cache[key]["data"].get("checks") or []
+            if any(c.get("name") == "Certificate Transparency"
+                   and c.get("status") == "unavailable" for c in checks):
+                del _cache[key]
+
+
+def _set_cached(cache_key: str, data: dict, ttl: int = CACHE_TTL):
+    with _cache_lock:
+        _cache[cache_key] = {"data": data, "ts": time.time(), "ttl": ttl}
         # Evict oldest entries if cache grows too large
         if len(_cache) > CACHE_MAX_SIZE:
             oldest_keys = sorted(_cache, key=lambda k: _cache[k]["ts"])[:100]
@@ -919,6 +972,7 @@ async def audit_domain(
     domain: str = Query(..., description="Domain to audit (e.g., example.com)"),
     selector: Optional[str] = Query(None, description="DKIM selector (e.g., google, s1)"),
     scope: Optional[str] = Query(None, description="Audit scope: deliverability, senders, email_security, complete (legacy keys still accepted)"),
+    fresh: bool = Query(False, description="Ask for a new run rather than the cached result. Honoured once the cached result is 30 seconds old."),
 ):
     """
     Run a comprehensive DNS and email security audit.
@@ -950,8 +1004,9 @@ async def audit_domain(
 
     cache_key = f"{domain}:{selector or ''}:{scope or 'complete'}"
 
-    # Check cache (always; nocache removed from public API to prevent abuse)
-    cached = _get_cached(cache_key)
+    # Check cache. fresh=1 passes over an entry only once it is
+    # CACHE_SHORT_TTL old; see the comment on that constant.
+    cached = _get_cached(cache_key, fresh=fresh)
     if cached:
         log.info("Cache hit: %s (rid=%s)", domain, request_id)
         # No audit ran, so the line says cached and carries no aprf: an
@@ -1083,9 +1138,8 @@ async def audit_domain(
                    status=log_status, error=log_error,
                    aprf=_aprf_log_state(result))
 
-        # Cache result (skip caching errors -- they may be transient)
-        if "error" not in result:
-            _set_cached(cache_key, result)
+        # Cache result (errors are skipped, an incomplete result is kept briefly)
+        _store_result(cache_key, result)
 
         result["request_id"] = request_id
         _payload = result
@@ -1106,6 +1160,7 @@ async def audit_stream(
     domain: str = Query(..., description="Domain to audit"),
     selector: Optional[str] = Query(None, description="DKIM selector"),
     scope: Optional[str] = Query(None, description="Audit scope: deliverability, senders, email_security, complete (legacy keys still accepted)"),
+    fresh: bool = Query(False, description="Ask for a new run rather than the cached result. Honoured once the cached result is 30 seconds old."),
 ):
     """Stream audit progress via Server-Sent Events."""
     global _active_audits
@@ -1138,7 +1193,7 @@ async def audit_stream(
     cache_key = f"{domain}:{selector or ''}:{scope or 'complete'}"
 
     # Check cache -- if cached, send result immediately
-    cached = _get_cached(cache_key)
+    cached = _get_cached(cache_key, fresh=fresh)
     if cached:
         log.info("SSE cache hit: %s (rid=%s)", domain, request_id)
         log_status, log_error = _audit_status(cached)
@@ -1315,9 +1370,8 @@ async def audit_stream(
 
                     if "_done" in msg:
                         result = msg["_result"]
-                        # Skip caching errors -- they may be transient
-                        if "error" not in result:
-                            _set_cached(cache_key, result)
+                        # Errors are skipped, an incomplete result is kept briefly
+                        _store_result(cache_key, result)
                         elapsed = round(time.time() - sse_start_time, 2)
                         log.info("SSE audit complete: %s -- %.2fs",
                                  domain, elapsed)
@@ -1394,7 +1448,10 @@ async def ct_retry(request: Request, domain: str = Query(..., description="Domai
     domain = _validate_domain(domain)
     # Bounded by the lookups' own timeouts: crt.sh (3 s + 5 s), then Cert
     # Spotter (3 s + 4 s).
-    return await anyio.to_thread.run_sync(retry_ct_card, domain)
+    card = await anyio.to_thread.run_sync(retry_ct_card, domain)
+    if card.get("status") != "unavailable":
+        _drop_cached_ct_unavailable(domain)
+    return card
 
 
 @app.get("/api/step-check", tags=["Audit"])
