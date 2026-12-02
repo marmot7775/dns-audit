@@ -75,6 +75,12 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
   services listed and no missing records claimed.
 
 ### Changed
+- Dependencies brought up to date (2026-12-02): fastapi 0.165.0 (was
+  0.141.1), uvicorn 0.55.0 (was 0.40.0), starlette 1.10 (was 1.3),
+  tldextract 5.4.0, python-dateutil 4.0.0, sentry-sdk 2.77.0 (was 2.71.0).
+  sentry-sdk stays on 2.x: 3.0 removes `sentry_sdk.scrubber`, which the
+  privacy filter in server.py is built on, so that move needs its own
+  change with tests/test_sentry_privacy.py reworked.
 - sendermap 0.1.15 (was 0.1.13). Who sends as you knows seven more
   services (SendCloud, Alibaba Cloud Direct Mail, Alibaba Mail, KnowBe4, Adobe
   Journey Optimizer, Vero and GreenArrow) and 23 more patterns, among them
