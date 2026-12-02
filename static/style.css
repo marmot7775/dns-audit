@@ -7605,6 +7605,23 @@ h3.services-sub,
     gap: 0.35rem;
 }
 
+/* A long name is cut with an ellipsis inside the chip, not left to widen
+   the page. The cut is on the label so the chip's 44px hit area, which
+   reaches outside its face, is not clipped with it. */
+.recent-audits-list .tag {
+    max-width: 100%;
+    min-width: 0;
+}
+
+.recent-chip-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    /* Room for descenders, which line-height 1 would cut off. */
+    line-height: 1.4;
+}
+
 /* ==========================================================================
    Run Another / CSV Export (Prompts 9, 15)
    ========================================================================== */

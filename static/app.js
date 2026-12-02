@@ -5529,7 +5529,13 @@ function _renderRecentAudits() {
             const chip = document.createElement('button');
             chip.type = 'button';
             chip.className = 'tag tag-hit';
-            chip.textContent = r.domain;
+            // The label is cut with an ellipsis when the name is wider than
+            // the page, so the whole name is kept where it can still be read.
+            const label = document.createElement('span');
+            label.className = 'recent-chip-label';
+            label.textContent = r.domain;
+            chip.appendChild(label);
+            chip.title = r.domain;
             chip.addEventListener('click', () => {
                 domainInput.value = r.domain;
                 runAudit(r.domain);
