@@ -1058,7 +1058,10 @@ function renderResults(data, selector = '') {
     const signals = data.defensive_signals || [];
     const sendsMail = !data.defensive_dns &&
         !signals.includes('null_mx') && !signals.includes('null_spf');
-    _renderContactNote(failCount, warnCount, unavailableCount, sendsMail);
+    // Work the Sender Map shows counts as something to change, so the note
+    // does not say "No problems found" under a map that says "Needs setup".
+    const mapOpen = senderMapOpenParts(data).reduce((n, p) => n + p.count, 0);
+    _renderContactNote(failCount, warnCount + mapOpen, unavailableCount, sendsMail);
 
     document.title = auditTabTitle(counts, data.domain);
 
@@ -1415,6 +1418,40 @@ function senderMapNodes(map) {
     return nodes.sort((a, b) => rank(a) - rank(b));
 }
 
+// What the map shows as still to do, in the words of its legend: services
+// with a required record missing, services with a risk on a record of their
+// own, and risks or warnings no service claims. The headline and the closing
+// note read this, so they cannot say "Nothing to fix" around a map that
+// says "Needs setup". Empty when the map is not drawn (renderSenderMap).
+function senderMapOpenParts(data) {
+    const map = data && data.sendermap;
+    if (_resultScope(data) !== 'senders' || !map || !(map.services || []).length) return [];
+    const nodes = senderMapNodes(map);
+    const missing = nodes.filter(n => n.state === 'missing').length;
+    const risk = nodes.filter(n => n.state === 'risk').length;
+    const across = domainFindings(map).length;
+    const parts = [];
+    if (missing) parts.push({ jump: 'missing', count: missing, text: `${missing} ${missing === 1 ? 'service needs' : 'services need'} setup` });
+    if (risk) parts.push({ jump: 'risk', count: risk, text: `${risk} ${risk === 1 ? 'service has' : 'services have'} a risk` });
+    if (across) parts.push({ jump: 'domain', count: across, text: `${across} to check across the domain` });
+    return parts;
+}
+
+// A count in the headline goes to the map and opens the first service in
+// that state; the domain count goes to the list above the map.
+function openSenderMapPart(jump) {
+    const slot = document.getElementById('sender-map-slot');
+    if (!slot) return;
+    const target = jump === 'domain'
+        ? slot.querySelector('.smap-domain-findings')
+        : slot.querySelector(`.smap-node.smap-${jump}`);
+    if (!target) return;
+    if (jump !== 'domain') { target.click(); target.focus({ preventScroll: true }); }
+    const headerH = document.querySelector('.site-header')?.offsetHeight || 0;
+    const y = slot.getBoundingClientRect().top + window.pageYOffset - headerH - 12;
+    window.scrollTo({ top: y, behavior: scrollBehavior() });
+}
+
 const SMAP_STATE_WORD = {
     ready: 'Set up', missing: 'Needs setup', risk: 'Has a risk', unverified: 'Found by name',
     account: 'Account only', reporting: 'Gets your reports',
@@ -1537,6 +1574,9 @@ function renderSenderMap(data) {
     // Open on the service that most needs attention, else the first.
     const first = nodes.find(n => n.state === 'risk') || nodes.find(n => n.state === 'missing') || nodes[0];
     if (first) slot.querySelector(`#${first.id}`).click();
+    document.querySelectorAll('#executive-summary [data-smap-jump]').forEach(btn => {
+        btn.addEventListener('click', () => openSenderMapPart(btn.dataset.smapJump));
+    });
     return true;
 }
 
@@ -3913,10 +3953,13 @@ function planTierParts(rm) {
 
 // "What to do: 1 important, 1 recommended, 5 optional", each count a button
 // that scrolls to its first row.
-function headlineSubline(rm) {
+function headlineSubline(rm, data) {
     const parts = planTierParts(rm);
-    if (!parts.length) return '<span class="es-subline-text">Nothing to fix.</span>';
-    const links = parts.map(p => `<button type="button" class="es-count" data-plan-tier="${p.tier}">${escapeHtml(p.text)}</button>`);
+    // On Who sends as you the map can hold work the plan has no row for.
+    const mapParts = senderMapOpenParts(data);
+    if (!parts.length && !mapParts.length) return '<span class="es-subline-text">Nothing to fix.</span>';
+    const links = parts.map(p => `<button type="button" class="es-count" data-plan-tier="${p.tier}">${escapeHtml(p.text)}</button>`)
+        .concat(mapParts.map(p => `<button type="button" class="es-count" data-smap-jump="${p.jump}">${escapeHtml(p.text)}</button>`));
     return `<span class="es-subline-text">What to do:</span> <span class="es-counts">${links.join('')}</span>`;
 }
 
@@ -3937,7 +3980,7 @@ function _headlineHtml(es, roadmap) {
     // The server says so since #396; an older cached result has no field.
     const hide = typeof es.hide_counts === 'boolean'
         ? es.hide_counts : (unread || /Nothing to fix\.?$/.test(headline));
-    const sub = hide ? '' : headlineSubline(roadmap);
+    const sub = hide ? '' : headlineSubline(roadmap, lastAuditData);
     return `<div class="es-head es-head-${state}">
         ${icon}
         <div class="es-head-text">
