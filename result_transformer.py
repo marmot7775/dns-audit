@@ -7350,7 +7350,8 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
                      "missing one means the record is broken.")
                     if _dkim_like else
                     (f"The TXT record at <strong>{_e(_name)}</strong> is not a DKIM key record: "
-                     "it has no v=DKIM1 and no p= tag. Receivers looking up this selector find no "
+                     "it is some other kind of record, with no DKIM public key in it. Receivers "
+                     "looking up this selector find no "
                      "key, so every signature made with it fails verification.")
                 ),
                 "details": _nk_details,

@@ -6011,10 +6011,10 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                         )
                         for rdata in answers
                     ]
-                    _key_txts = [
-                        t for t in _txts
-                        if "p=" in t and not t.strip().startswith("v=spf1")
-                    ]
+                    # Chosen by the key record parser, not a "p=" substring:
+                    # a valid record may write "p = ...", and a token ending
+                    # in base64 padding or a DMARC record is not a key.
+                    _key_txts = dkim_key_records(_txts)
                     if _key_txts:
                         txt = _key_txts[0]
                         key_analysis = analyze_dkim_key_strength(txt)
@@ -6029,11 +6029,7 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                                 "severity": "warning",
                                 "issue": f"{len(_key_txts)} DKIM keys published at {_fqdn}",
                                 "plain_english": (
-                                    f"{len(_key_txts)} TXT records at {_fqdn} carry a p= tag. "
-                                    "Receivers pick one and the choice is not yours to make, so "
-                                    "a signature made with the other key can fail. This audit "
-                                    "graded the first record. Publish one key per selector and "
-                                    "give a rotating key its own selector name."
+                                    DKIM_MULTIPLE_KEYS_TEXT.format(n=len(_key_txts), fqdn=_fqdn)
                                 ),
                             })
                     else:

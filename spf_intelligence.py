@@ -12,7 +12,7 @@ import dns.exception
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FuturesTimeoutError, as_completed
 from typing import Any, List, Dict, Optional, Callable
 
-from dkim_formatter import analyze_dkim_key_strength
+from dkim_formatter import DKIM_MULTIPLE_KEYS_TEXT, analyze_dkim_key_strength, dkim_key_records
 
 from dns_tools import get_resolver, get_uncached_resolver, resolve_probe
 
@@ -43,9 +43,19 @@ DKIM_WAVE_CHUNK = DKIM_FALLBACK_CHUNK
 
 # _test_selector's return for a probe that got no answer at all.
 _UNANSWERED: Any = object()
-# A probe that ended in SERVFAIL or another resolver failure: counted as
-# tested, as before, but not as answered, since nothing was learned.
+# A probe that ended in SERVFAIL or another resolver failure. Nothing was
+# learned, so it is not counted as checked: it goes into the same drop
+# accounting as a probe that timed out, under its own count.
 _FAILED: Any = object()
+
+
+def _txt_values(answers) -> List[str]:
+    """Every TXT record in an answer, one joined string each."""
+    return [
+        "".join(s.decode("utf-8", errors="replace") if isinstance(s, bytes) else str(s)
+                for s in rdata.strings)
+        for rdata in answers
+    ]
 
 # Map SPF includes to the vendor and category the SPF card names
 SPF_VENDOR_MAP = {
@@ -372,18 +382,13 @@ def smart_dkim_check(domain: str, spf_record: Optional[str] = None,
             # at answers[0] dropped the key whenever a domain verification
             # token happened to sort first, and the domain was then reported
             # as having no DKIM at all.
-            dkim_record = None
-            for rdata in answers:
-                txt = "".join(
-                    s.decode("utf-8", errors="replace") if isinstance(s, bytes) else str(s)
-                    for s in rdata.strings
-                )
-                if "p=" in txt and not txt.strip().startswith("v=spf1"):
-                    dkim_record = txt
-                    break
-
-            if dkim_record is None:
+            # Key records are chosen by the record parser, not a "p="
+            # substring: a valid record may write "p = ...", and a token
+            # ending in base64 padding or a DMARC record is not a key.
+            key_records = dkim_key_records(_txt_values(answers))
+            if not key_records:
                 return None
+            dkim_record = key_records[0]
 
             # Key type and size come from the same analyzer the manual
             # selector path uses, so both discovery paths hand downstream
@@ -404,6 +409,7 @@ def smart_dkim_check(domain: str, spf_record: Optional[str] = None,
                 'cname_target': cname_target,
                 'cname_chain': cname_chain,
                 'discovery_priority': 'HIGH' if matched_vendor else 'LOW',
+                'key_records': len(key_records),
             }
         except dns.exception.Timeout:
             # No answer at all. Not the same as NXDOMAIN: the name may hold a
@@ -522,6 +528,13 @@ def smart_dkim_check(domain: str, spf_record: Optional[str] = None,
     result['answered_selectors'] = sorted(answered)
 
     result['unanswered_count'] = unanswered
+    for r in found:
+        if r.get('key_records', 1) > 1:
+            result.setdefault('issues', []).append({
+                'severity': 'warning',
+                'issue': f"{r['key_records']} DKIM keys published at {r['fqdn']}",
+                'plain_english': DKIM_MULTIPLE_KEYS_TEXT.format(n=r['key_records'], fqdn=r['fqdn']),
+            })
     dangling.sort(key=lambda r: selector_order.get(r['selector'], 999))
     result['dangling_selectors'] = _classify_dangling(dangling, found)
     for d in result['dangling_selectors']:
