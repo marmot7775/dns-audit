@@ -3138,13 +3138,14 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
         6: "DSA-NSEC3-SHA1 (deprecated)",
         7: "RSASHA1-NSEC3-SHA1 (legacy)",
         8: "RSA/SHA-256 (recommended)",
-        10: "RSA/SHA-512 (strong)",
+        10: "RSA/SHA-512",
         12: "GOST R 34.10-2001 (deprecated)",
         13: "ECDSA P-256/SHA-256 (recommended, modern)",
         14: "ECDSA P-384/SHA-384 (strong)",
         15: "Ed25519 (recommended, modern)",
         16: "Ed448 (strong)",
         17: "SM2/SM3 (rarely supported)",
+        18: "ML-DSA-44 (rarely supported)",
         23: "GOST R 34.10-2012 (rarely supported)",
         253: "Private algorithm",
         254: "Private algorithm",
@@ -3161,6 +3162,9 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
     # DS digest types: 2 (SHA-256) and 4 (SHA-384) are the ones validators
     # implement and the registry still allows for delegation.
     SUPPORTED_DS_DIGESTS = {2, 4}
+    # MUST NOT for delegation and for validation (0 reserved, 3 GOST R
+    # 34.11-94, RFC 9906): the same row as the deprecated algorithms.
+    DEPRECATED_DS_DIGESTS = {0, 3}
 
     result: Dict[str, Any] = {
         "has_dnssec": False,
@@ -3234,9 +3238,10 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
                 _add_issue(
                     "warning",
                     f"Legacy DNSSEC algorithm: {algo_name}",
-                    f"Algorithm {algo} is functional but not recommended for new deployments. "
-                    "Modern algorithms offer better security and smaller signatures.",
-                    "Consider migrating to algorithm 13 (ECDSA P-256) for better performance and security.",
+                    f"Algorithm {algo} signs with SHA-1. The IANA DNSSEC registry marks it MUST NOT "
+                    "for signing (RFC 9905). Resolvers are still expected to validate it, but "
+                    "some have already dropped SHA-1 and treat such a zone as unsigned.",
+                    "Migrate to algorithm 13 (ECDSA P-256) or 8 (RSA/SHA-256).",
                 )
         # Beside an algorithm validators do implement, a rare one costs
         # nothing: they validate with the one they know.
@@ -3455,6 +3460,18 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
                     "the chain validates, but SHA-1 is being retired.",
                     "Ask your registrar to publish a SHA-256 (digest type 2) DS record "
                     "for the same key, then remove the SHA-1 one.",
+                )
+            elif all(d in DEPRECATED_DS_DIGESTS for d in _digests):
+                result["ds_digest_unsupported"] = True
+                _add_issue(
+                    "error",
+                    "The only DS record uses a deprecated digest type",
+                    "The DS record at the parent uses digest type "
+                    + ", ".join(str(d) for d in _digests) + ", which the IANA registry "
+                    "marks MUST NOT for delegation and for validation (RFC 9906). "
+                    "Resolvers ignore such a DS record and treat the zone as unsigned.",
+                    "Ask your registrar to publish a SHA-256 (digest type 2) DS record "
+                    "for the same key.",
                 )
             else:
                 result["ds_digest_unsupported"] = True

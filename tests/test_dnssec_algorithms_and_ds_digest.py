@@ -89,7 +89,7 @@ def test_algorithm_12_is_deprecated_like_1_3_and_6():
     assert "treat it as unsigned" in card["explanation"]
 
 
-@pytest.mark.parametrize("algorithm", [17, 23, 253, 99])
+@pytest.mark.parametrize("algorithm", [17, 18, 23, 253, 99])
 def test_rarely_supported_or_unassigned_algorithm_alone_is_amber(algorithm):
     raw, card = _run([algorithm])
     assert card["status"] == "warn"
@@ -123,10 +123,43 @@ def test_sha1_ds_beside_a_sha256_ds_passes():
     assert card["status"] == "pass"
 
 
-def test_ds_digest_few_resolvers_support_is_amber():
-    raw, card = _run([13], ds_digests=(3,))
+@pytest.mark.parametrize("digest", [5, 6, 77])
+def test_ds_digest_few_resolvers_support_is_amber(digest):
+    """Validation is MAY in the registry (5, 6) or the number is unassigned."""
+    raw, card = _run([13], ds_digests=(digest,))
     assert card["status"] == "warn"
     assert "treat it as unsigned" in card["explanation"]
+
+
+def test_deprecated_gost_ds_digest_alone_fails_like_a_deprecated_algorithm():
+    """Digest type 3 is MUST NOT for delegation and validation (RFC 9906)."""
+    raw, card = _run([13], ds_digests=(3,))
+    assert card["status"] == "fail"
+    assert "digest type 3" in _text(card)
+    assert "DNSSEC is on" not in card["explanation"]
+    assert "treat it as unsigned" in card["explanation"]
+    assert "SHA-256" in card["fix"]
+
+
+def test_deprecated_ds_digest_beside_a_sha256_ds_passes():
+    raw, card = _run([13], ds_digests=(2, 3))
+    assert card["status"] == "pass"
+
+
+def test_sha1_algorithms_are_described_as_the_registry_has_them():
+    """5 and 7: MUST NOT for signing, still validated (RFC 9905)."""
+    for algorithm in (5, 7):
+        raw, card = _run([algorithm])
+        issue = next(i for i in raw["issues"] if i["issue"].startswith("Legacy DNSSEC"))
+        assert "MUST NOT" in issue["plain_english"] and "RFC 9905" in issue["plain_english"]
+        assert card["status"] == "warn"
+
+
+def test_rsa_sha512_validates_everywhere_but_is_not_called_strong():
+    """10: validators MUST implement it; signing is NOT RECOMMENDED."""
+    raw, card = _run([10])
+    assert card["status"] == "pass"
+    assert "strong" not in _text(card)
 
 
 def test_legacy_algorithm_on_a_validating_chain_does_not_say_cannot_verify():
