@@ -1448,9 +1448,10 @@ function _smapDetail(node, map) {
 // Sendermap's story ends by naming the lookups this audit leaves off (the
 // website, sending subdomains) as "turned off", the words of its command
 // line. On this page they read as a setting the visitor can change, so that
-// sentence goes.
+// sentence goes. It is the story's last sentence and can hold full stops of
+// its own ("crt.sh"), so the cut runs to the end, not to the first stop.
 function smapStory(story) {
-    return String(story || '').replace(/\s*Not checked:[^.]*turned off[^.]*\./, '').trim();
+    return String(story || '').replace(/\s*Not checked:(?=[\s\S]*(?:turned off|--))[\s\S]*$/, '').trim();
 }
 
 function renderSenderMap(data) {
