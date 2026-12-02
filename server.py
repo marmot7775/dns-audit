@@ -835,7 +835,7 @@ def _validate_selector(selector: Optional[str], domain: str) -> Optional[str]:
     """
     selector = selector.strip() if selector else None
     if selector and not SELECTOR_PATTERN.match(selector):
-        raise HTTPException(status_code=400, detail="Invalid DKIM selector. Use letters, digits and hyphens, with periods between parts (RFC 6376 section 3.1).")
+        raise HTTPException(status_code=400, detail="Invalid DKIM selector. Use letters, digits, hyphens and underscores, with periods between parts.")
     if selector and len(selector) + len("._domainkey.") + len(domain) > 253:
         raise HTTPException(status_code=400, detail="Invalid DKIM selector: the full name would be longer than 253 characters.")
     return selector

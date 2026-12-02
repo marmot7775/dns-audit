@@ -82,8 +82,11 @@ DOMAIN_PATTERN = re.compile(
 
 # RFC 6376 section 3.1: selector = sub-domain *( "." sub-domain ). Each
 # label is letters, digits and hyphens, 63 at most; periods separate labels
-# ("march2005.reykjavik" is the RFC's own example).
-SELECTOR_PATTERN = re.compile(r'^(?=.{1,253}\Z)[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})*\Z')
+# ("march2005.reykjavik" is the RFC's own example). The underscore is outside
+# that grammar and is accepted all the same: services publish selectors with
+# one (aweber_key_a), DNS serves them, receivers look them up, and the
+# discovery sweep reports them, so the box has to take what the card names.
+SELECTOR_PATTERN = re.compile(r'^(?=.{1,253}\Z)[A-Za-z0-9_-]{1,63}(\.[A-Za-z0-9_-]{1,63})*\Z')
 
 # ============================================================
 # Build identity
