@@ -124,8 +124,19 @@ def detect_anomalies(raw_results: dict, has_mx: bool, is_defensive: bool = False
         mta_sts_txt = mta_sts.get("txt_record") or mta_sts.get("record")
         tls_rpt_record = tls_rpt.get("record") or tls_rpt.get("txt_record")
         # An unread TLS-RPT lookup says nothing about whether one exists.
+        # The text follows the policy mode (RFC 8461 section 5): only
+        # enforce refuses delivery, testing delivers anyway and exists to
+        # collect reports, none is no policy at all. With no mode read (the
+        # policy file could not be fetched or parsed) nothing is claimed.
+        _sts_mode = mta_sts.get("policy_mode")
+        _recommendation = (
+            "Add a TLS-RPT record (_smtp._tls.<domain> TXT "
+            f"\"v=TLSRPTv1; rua=mailto:tls-reports@{domain}\") "
+            "so that sending servers can report TLS negotiation failures."
+        )
         if (mta_sts_txt and not tls_rpt_record
-                and tls_rpt.get("status") != "unavailable"):
+                and tls_rpt.get("status") != "unavailable"
+                and _sts_mode == "enforce"):
             anomalies.append({
                 "title": "MTA-STS configured without TLS-RPT",
                 "description": (
@@ -134,11 +145,21 @@ def detect_anomalies(raw_results: dict, has_mx: bool, is_defensive: bool = False
                     "establish TLS, delivery fails and you will not know unless senders report it."
                 ),
                 "severity": "medium",
-                "recommendation": (
-                    "Add a TLS-RPT record (_smtp._tls.<domain> TXT "
-                    f"\"v=TLSRPTv1; rua=mailto:tls-reports@{domain}\") "
-                    "so that sending servers can report TLS negotiation failures."
+                "recommendation": _recommendation,
+            })
+        elif (mta_sts_txt and not tls_rpt_record
+                and tls_rpt.get("status") != "unavailable"
+                and _sts_mode == "testing"):
+            anomalies.append({
+                "title": "MTA-STS in testing mode without TLS-RPT",
+                "description": (
+                    "MTA-STS testing mode exists to collect reports: mail that fails "
+                    "the policy is delivered anyway, and senders report the failure "
+                    "through TLS-RPT. With no TLS-RPT record no reports arrive, so "
+                    "the test tells you nothing about whether enforce mode is safe."
                 ),
+                "severity": "medium",
+                "recommendation": _recommendation,
             })
 
     # 5. BIMI without strong DMARC

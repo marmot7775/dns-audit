@@ -159,7 +159,7 @@ class TestSpfLookupCountIsNotAnAnomaly:
 class TestMtaStsWithoutTlsRpt:
     def test_mta_sts_present_tls_rpt_missing(self):
         raw = {
-            "mta_sts": {"txt_record": "v=STSv1; id=20240101"},
+            "mta_sts": {"txt_record": "v=STSv1; id=20240101", "policy_mode": "enforce"},
             "tls_rpt": {"record": None},
         }
         result = detect_anomalies(raw, has_mx=True)
@@ -182,7 +182,7 @@ class TestMtaStsWithoutTlsRpt:
 
     def test_alt_field_name_record(self):
         raw = {
-            "mta_sts": {"record": "v=STSv1; id=20240101"},
+            "mta_sts": {"record": "v=STSv1; id=20240101", "policy_mode": "enforce"},
             "tls_rpt": {},
         }
         result = detect_anomalies(raw, has_mx=True)
@@ -486,7 +486,7 @@ class TestSeverityOrdering:
             # high: single nameserver
             "nameservers": {"nameservers": [{"hostname": "ns1.example.com"}], "ns_count": 1},
             # medium: MTA-STS without TLS-RPT
-            "mta_sts": {"txt_record": "v=STSv1; id=1"},
+            "mta_sts": {"txt_record": "v=STSv1; id=1", "policy_mode": "enforce"},
             "tls_rpt": {"record": None},
         }
         result = detect_anomalies(raw, has_mx=False)
