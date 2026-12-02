@@ -9,6 +9,31 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
 
 ## [Unreleased]
 
+### Fixed
+- Eight wrong verdicts found by testing live domains on 2026-11-28:
+  - Subdomain probe: a name counts as existing only when it answers with
+    records. Zones with compact denial (RFC 9824, Cloudflare's DNSSEC
+    default) showed all 20 probed names as discovered. A wildcard is named
+    in the summary instead of counted as discoveries.
+  - BIMI: a declination record (`l=` and `a=` empty) reads as Declined, not
+    as configured, and no longer counts toward coverage.
+  - Protocol coverage skips checks that do not apply.
+  - Provider scorecard: a published but weak MTA-STS, TLS-RPT, DANE or BIMI
+    record shows as partial or broken, not as missing.
+  - SPF card: no include for a vendor seen only at subdomains (wordpress.org
+    and Google Workspace at events.wordpress.org). A vendor seen only by a
+    DKIM key gets a conditional note, since the key does not show the
+    envelope sender (python.org and Mailjet).
+  - Change set: adding rua is its own step at the published policy, ahead
+    of any move to enforcement, and np or sp is never set weaker than p.
+    Stage 3 asks for rua first when the record has none.
+  - SPF: one threshold for overly broad ranges, ip4 /16 and ip6 /32, shared
+    by the card and the misconfiguration list. ip6 /47 and /48 are no longer
+    called very broad.
+  - Record builder and migration path use the marked placeholder report
+    address instead of inventing dmarc-reports@ the domain, and the builder
+    lists fo= when it drops it.
+
 ### Added
 - SEO site audit fixes ([doc](docs/history/seo-site-audit.md)): the home page
   shows the four questions its FAQPage markup describes, every article ends

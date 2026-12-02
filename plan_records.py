@@ -362,19 +362,30 @@ def build_change_set(items: List[Dict], editors: Dict[str, Callable],
             edit = rec.get("edit")
             key = None
             if edit and edit.get("base"):
-                key = (rec["type"], rec["host"].lower(), edit["kind"], edit["base"])
+                # An edit that enforces gets an entry of its own, after the
+                # edits that do not: a report address goes out first and
+                # stays at the published policy. proton.me (p=quarantine, no
+                # rua) was given one step that added rua, raised p to reject
+                # and added np=quarantine, so the reports that should decide
+                # the move to reject could not exist before it.
+                enf = bool(rec.get("enforcing")) or (
+                    edit["kind"] == "dmarc" and makes_enforcing(edit["base"], rec.get("value")))
+                key = (rec["type"], rec["host"].lower(), edit["kind"], edit["base"], enf)
             if key and key in by_key:
                 entry = by_key[key]
-                merged = entry["_edit"]
-                merged["set"].update(edit.get("set") or {})
-                for t in edit.get("remove") or ():
-                    merged["remove"].append(t)
-                    merged["set"].pop(t, None)
-                merged["first"] = merged.get("first") or edit.get("first")
-                entry["value"] = _apply_edit(merged, editors)
+                _merge_edit(entry["_edit"], edit)
+                entry["value"] = _apply_edit(entry["_edit"], editors)
                 entry["placeholder"] = has_placeholder(entry["value"])
                 entry["enforcing"] = entry["enforcing"] or bool(rec.get("enforcing"))
                 _add_reason(entry, item, rec)
+                if not key[-1]:
+                    # The enforcing step republishes the whole record, so it
+                    # carries this edit too rather than undoing it.
+                    later = by_key.get(key[:-1] + (True,))
+                    if later:
+                        _merge_edit(later["_edit"], edit, keep_own=True)
+                        later["value"] = _apply_edit(later["_edit"], editors)
+                        later["placeholder"] = has_placeholder(later["value"])
                 continue
             entry = {
                 "protocol": item.get("protocol", ""),
@@ -397,11 +408,45 @@ def build_change_set(items: List[Dict], editors: Dict[str, Callable],
             _add_reason(entry, item, rec)
             if key:
                 entry["_edit"] = {"kind": edit["kind"], "base": edit["base"],
-                                  "set": dict(edit.get("set") or {}),
-                                  "remove": list(edit.get("remove") or ()),
-                                  "first": edit.get("first")}
+                                  "set": {}, "remove": [], "first": None}
+                plain = by_key.get(key[:-1] + (False,)) if key[-1] else None
+                if plain:
+                    _merge_edit(entry["_edit"], plain["_edit"])
+                _merge_edit(entry["_edit"], edit)
+                clamps = (edit["kind"] == "dmarc"
+                          and _no_weaker_subpolicy(entry["_edit"])["set"] != entry["_edit"]["set"])
+                if plain or clamps:
+                    entry["value"] = _apply_edit(entry["_edit"], editors)
+                    entry["placeholder"] = has_placeholder(entry["value"])
+                later = by_key.get(key[:-1] + (True,)) if not key[-1] else None
+                if later:
+                    _merge_edit(later["_edit"], edit, keep_own=True)
+                    later["value"] = _apply_edit(later["_edit"], editors)
+                    later["placeholder"] = has_placeholder(later["value"])
                 by_key[key] = entry
             entries.append(entry)
+    # Only a report address needs a step of its own: it is what the move to
+    # enforcement waits on. Any other plain edit folds back into the
+    # enforcing step, which already carries it, where the plain step stood.
+    # A record's enforcing step comes after its plain one, whatever order the
+    # plan listed the rows in.
+    for key, entry in list(by_key.items()):
+        if not key[-1]:
+            continue
+        plain = by_key.get(key[:-1] + (False,))
+        if not plain:
+            continue
+        if "rua" not in plain["_edit"]["set"]:
+            entries.remove(entry)
+            entries[entries.index(plain)] = entry
+            for field in ("actions", "why", "notes"):
+                entry[field] = plain[field] + [x for x in entry[field] if x not in plain[field]]
+            entry["priority"] = plain["priority"] if plain["priority"] else entry["priority"]
+            entry["optional"] = plain["optional"] and entry["optional"]
+            continue
+        if entries.index(entry) < entries.index(plain):
+            entries.remove(entry)
+            entries.insert(entries.index(plain) + 1, entry)
     for e in entries:
         if e["protocol"] == "DMARC" and e["type"] == "TXT" and e["value"] is not None:
             base = (e.get("_edit") or {}).get("base")
@@ -449,7 +494,45 @@ def build_change_set(items: List[Dict], editors: Dict[str, Callable],
             "rows_without_records": rows_without}
 
 
+def _merge_edit(into: Dict, edit: Dict, keep_own: bool = False) -> None:
+    """Fold one row's edit into a merged one. keep_own leaves the tags the
+    merged edit already sets alone: an enforcing step keeps its own p= when
+    an earlier step's edit is carried into it."""
+    for k, v in (edit.get("set") or {}).items():
+        if keep_own and k in into["set"]:
+            continue
+        into["set"][k] = v
+        if k in into["remove"]:
+            into["remove"].remove(k)
+    for t in edit.get("remove") or ():
+        if keep_own and t in into["set"]:
+            continue
+        if t not in into["remove"]:
+            into["remove"].append(t)
+        into["set"].pop(t, None)
+    into["first"] = into.get("first") or edit.get("first")
+
+
+def _no_weaker_subpolicy(edit: Dict) -> Dict:
+    """A DMARC edit whose sp= or np= would ask for less than its p=, raised
+    to p=. The plan offers np= at the published p (np=quarantine for a
+    p=quarantine record); once the same step raises p, that np would be a
+    weaker policy for made-up subdomains than the domain's own."""
+    p = (edit["set"].get("p") or dict(parse_tags(edit.get("base"))).get("p") or "").lower()
+    rank = _POLICY_RANK.get(p)
+    if rank is None:
+        return edit
+    out = dict(edit, set=dict(edit["set"]))
+    for tag in ("sp", "np"):
+        v = (out["set"].get(tag) or "").lower()
+        if v in _POLICY_RANK and _POLICY_RANK[v] < rank:
+            out["set"][tag] = p
+    return out
+
+
 def _apply_edit(edit: Dict, editors: Dict[str, Callable]) -> Optional[str]:
+    if edit["kind"] == "dmarc":
+        edit = _no_weaker_subpolicy(edit)
     fn = editors[edit["kind"]]
     if edit["kind"] == "tags":
         return fn(edit["base"], edit["set"], edit["remove"], first=edit.get("first"))

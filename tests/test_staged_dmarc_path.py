@@ -603,3 +603,14 @@ def test_the_stepper_text_clears_contrast(browser, none_result, theme):  # noqa:
         assert not errors, errors
     finally:
         ctx.close()
+
+
+def test_stage_three_without_a_report_address_asks_for_one_first():
+    """proton.me (2026-11-28): p=quarantine and no rua. The move to reject
+    waits on reports, so the stage says the address comes first."""
+    st = _stage("v=DMARC1; p=quarantine")
+    assert st["stage_number"] == 3
+    assert st["condition"].startswith("Your record has no report address")
+    assert "rua=" in st["condition"]
+    with_rua = _stage(f"v=DMARC1; p=quarantine; rua={RUA}")
+    assert not with_rua["condition"].startswith("Your record has no report address")

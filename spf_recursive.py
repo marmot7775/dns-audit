@@ -91,6 +91,22 @@ SPF_INDETERMINATE = "indeterminate"
 # RFC 7208 section 4.6.4 caps the terms that cause a DNS query at 10.
 SPF_LOOKUP_LIMIT = 10
 
+# The shortest prefix an ip4: or ip6: term may have before the SPF card calls
+# it overly broad. The card and the misconfiguration list used to disagree
+# (<= 48 and < 48 for IPv6), and both called posteo.de's /47 and /48 very
+# broad. A /48 is the standard assignment to one site and a /47 is two; a
+# /32 is a whole provider allocation, the IPv6 counterpart of an IPv4 /16
+# (65,536 addresses). Big senders publish nothing shorter than /36.
+BROAD_IP4_PREFIX = 16
+BROAD_IP6_PREFIX = 32
+
+
+def is_broad_range(family: str, prefix: int) -> bool:
+    """True when an ip4: or ip6: range of this prefix is overly broad. /0 is
+    left to the +all checks."""
+    limit = BROAD_IP4_PREFIX if family == "ip4" else BROAD_IP6_PREFIX
+    return 0 < prefix <= limit
+
 # DNS queries one count_spf_lookups walk may send. Receivers stop at 10
 # lookups; this walk keeps going so it can report the true total, and
 # without a cap a record tree the audited domain controls decides how much

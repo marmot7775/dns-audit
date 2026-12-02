@@ -66,7 +66,7 @@ def test_every_plan_row_targets_the_owners_own_name(audit):
     row = rows[0]
     assert row["priority"] == "critical"
     assert row["host"] == f"_dmarc.{DOMAIN}"
-    assert row["record"] == f"v=DMARC1; p=none; rua=mailto:dmarc-reports@{DOMAIN}"
+    assert row["record"] == f"v=DMARC1; p=none; rua=mailto:REPLACE-WITH-YOUR-ADDRESS@{DOMAIN}"
     assert "co.za registry" in row["impact"] and "RFC 9989" in row["impact"]
     for r in result["security_roadmap"]["items"]:
         assert r.get("host") != "_dmarc.co.za", r
