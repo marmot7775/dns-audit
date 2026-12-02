@@ -9273,8 +9273,14 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
     # signed domain on an unsigned MX host that its chain was valid.
     if has_tlsa:
         found = [hr for hr in tlsa_records if hr.get("found")]
-        validated = [hr["mx_host"] for hr in found if hr.get("validated")]
+        # Protected: the answer validates and at least one record in it is
+        # one a sender can use (RFC 7672 section 2.2). A result stored
+        # before the usable field reads as usable.
+        validated = [hr["mx_host"] for hr in found
+                     if hr.get("validated") and hr.get("usable", True)]
         unvalidated = [hr["mx_host"] for hr in found if not hr.get("validated")]
+        unusable = [hr["mx_host"] for hr in found
+                    if hr.get("validated") and not hr.get("usable", True)]
         missing = [hr["mx_host"] for hr in tlsa_records
                    if not hr.get("found") and not hr.get("error")]
         details = []
@@ -9283,7 +9289,9 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
                 ok = bool(hr.get("validated"))
                 for rec in hr.get("records", []):
                     details.append({
-                        "type": "good" if ok else "info",
+                        "type": ("error" if rec.get("malformed")
+                                 else "warning" if rec.get("usable") is False
+                                 else "good" if ok else "info"),
                         "text": f"{hr['mx_host']}: {rec['usage_name']}, {rec['selector_name']}, {rec['matching_type_name']}"
                     })
                 details.append(
@@ -9306,8 +9314,9 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
                 ("This domain's zone is signed but has no DS record at the parent"
                  if _unanchored else "This domain's zone is not DNSSEC-signed")
                 + ", so its MX records are not authenticated and an attacker on the path "
-                "could redirect mail to other hosts. The TLSA records above still protect "
-                "mail that reaches these MX hosts."
+                "could redirect mail to other hosts."
+                + (" The TLSA records above still protect mail that reaches these MX hosts."
+                   if validated else "")
             )})
         elif dnssec_ok:
             details.append({"type": "good", "text": "This domain's MX records are DNSSEC-signed, so they cannot be forged to redirect mail"})
@@ -9317,17 +9326,34 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
                 details.append(_issue_to_detail(issue))
 
         _n = len(validated)
-        if unvalidated and not validated:
+        _malformed_hosts = [hr["mx_host"] for hr in found
+                            if any(r.get("malformed") for r in hr.get("records", []))]
+        if unvalidated and not validated and not unusable:
             status = "warn"
             verdict = "TLSA present but not DNSSEC validated"
-        elif unvalidated:
+        elif not validated:
             status = "warn"
-            verdict = f"DANE-protected on {_n}/{mx_checked} MX hosts, TLSA not validated on {len(unvalidated)}"
+            # Malformed records can never be used. The PKIX usages are ones
+            # a sender may ignore (RFC 7672 section 3.1.3), not must.
+            verdict = ("TLSA records published, but none that senders can use"
+                       if _malformed_hosts else
+                       "TLSA records published, but senders may ignore them")
+        elif unvalidated or unusable:
+            status = "warn"
+            verdict = f"DANE-protected on {_n}/{mx_checked} MX hosts" + (
+                f", TLSA not validated on {len(unvalidated)}" if unvalidated else "") + (
+                f", TLSA not usable on {len(unusable)}" if unusable else "")
         else:
             status = "pass"
             if any(i.get("severity") == "warning" for i in issues) or mx_with_tlsa < mx_checked:
                 status = "warn"
             verdict = f"DANE-protected ({_n}/{mx_checked} MX hosts)"
+        # A record that can never match is a broken record.
+        _errors = [i for i in issues if i.get("severity") == "error"]
+        if _errors:
+            status = "fail"
+            if validated and not (unvalidated or unusable):
+                verdict += ", with a TLSA record that cannot be used"
 
         if unvalidated:
             explanation = (
@@ -9342,6 +9368,19 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
                 "its DS record, or ask the operator of that host to. The TLSA records already "
                 "published take effect once they validate."
             )
+        elif unusable:
+            explanation = (
+                f"TLSA records are published for {', '.join(unusable)}, but none of them is "
+                + ("one a sending server can use. "
+                   if any(h in _malformed_hosts for h in unusable) else
+                   "one a sending server has to use: section 3.1.3 lets senders treat the "
+                   "PKIX usages (0 and 1) as unusable. ")
+                + "DANE (<a href=\"https://datatracker.ietf.org/doc/html/rfc7672\" target=\"_blank\" rel=\"noopener\">RFC 7672</a>) "
+                "section 2.2 has a sender that finds no usable TLSA record still require TLS "
+                "but not check the certificate, so DANE does not authenticate "
+                f"{'that host' if len(unusable) == 1 else 'those hosts'}."
+            )
+            fix = _first_fix(_errors) or _first_fix(issues)
         else:
             explanation = (
                 "DANE (<a href=\"https://datatracker.ietf.org/doc/html/rfc7672\" target=\"_blank\" rel=\"noopener\">RFC 7672</a>) is configured: "
@@ -9349,7 +9388,7 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
                 "mail servers that implement RFC 7672 can verify your mail server's TLS certificate "
                 "through those records, independent of the public CA trust model."
             )
-            fix = _first_fix(issues)
+            fix = _first_fix(_errors) or _first_fix(issues)
             if not fix and missing:
                 fix = f"Add TLSA records for: {', '.join(missing)}"
 

@@ -4344,7 +4344,44 @@ def _raw_check_dane(domain: str, raw_results: Dict[str, Any]) -> Dict[str, Any]:
                     "cert_data_short": cert_data[:16] + "..." if len(cert_data) > 16 else cert_data,
                     "raw": f"{usage} {selector} {mtype} {cert_data[:64]}...",
                 }
+                # RFC 6698 section 4.1: a usage, selector or matching type
+                # the client does not understand, or malformed comparison
+                # data, makes the record unusable. A digest of the wrong
+                # length can never match a certificate.
+                problems = []
+                if usage not in USAGE_NAMES:
+                    problems.append(f"certificate usage {usage} is not one senders understand")
+                if selector not in SELECTOR_NAMES:
+                    problems.append(f"selector {selector} is not one senders understand")
+                if mtype not in MATCHING_NAMES:
+                    problems.append(f"matching type {mtype} is not one senders understand")
+                else:
+                    _want = {1: 32, 2: 64}.get(mtype)
+                    _got = len(rdata.cert)
+                    if _want and _got != _want:
+                        problems.append(
+                            f"a {MATCHING_NAMES[mtype]} digest is {_want} bytes and "
+                            f"this one is {_got}")
+                    elif not _got:
+                        problems.append("the certificate data is empty")
+                rec_info["malformed"] = "; ".join(problems) or None
+                # RFC 7672 section 3.1.3: SMTP clients may treat the PKIX
+                # usages as unusable, so they do not count as protection.
+                rec_info["usable"] = not problems and usage in (2, 3)
                 host_result["records"].append(rec_info)
+                if problems:
+                    _add_issue(
+                        "error",
+                        f"Unusable TLSA record on {mx_host}",
+                        f"A TLSA record at {query_name} ({usage} {selector} {mtype}) cannot "
+                        f"be used: {rec_info['malformed']}. RFC 6698 section 4.1 has senders "
+                        "treat such a record as unusable, so it can never match the mail "
+                        "server's certificate.",
+                        f"Replace the TLSA record for {mx_host} with a correct one. The usual "
+                        "form is usage 3 (DANE-EE), selector 1 (SPKI), matching type 1 "
+                        "(SHA-256), followed by the 32-byte SHA-256 digest of the server's "
+                        "public key.",
+                    )
 
                 # Per-record warnings
                 if usage in (0, 1):
@@ -4352,7 +4389,8 @@ def _raw_check_dane(domain: str, raw_results: Dict[str, Any]) -> Dict[str, Any]:
                         "warning",
                         f"PKIX usage ({USAGE_NAMES[usage]}) on {mx_host}",
                         f"TLSA usage {usage} ({USAGE_NAMES[usage]}) relies on the CA PKI system. "
-                        "RFC 7672 recommends usage 2 (DANE-TA) or 3 (DANE-EE) for SMTP.",
+                        "RFC 7672 recommends usage 2 (DANE-TA) or 3 (DANE-EE) for SMTP, "
+                        "and section 3.1.3 lets a sending server treat this record as unusable.",
                         f"Change the TLSA record for {mx_host} to usage 3 (DANE-EE) with selector 1 (SPKI).",
                     )
                 if mtype == 0:
@@ -4366,6 +4404,7 @@ def _raw_check_dane(domain: str, raw_results: Dict[str, Any]) -> Dict[str, Any]:
 
             if host_result["records"]:
                 host_result["found"] = True
+                host_result["usable"] = any(r["usable"] for r in host_result["records"])
                 result["has_tlsa"] = True
                 result["mx_hosts_with_tlsa"] += 1
 
