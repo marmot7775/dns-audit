@@ -1494,6 +1494,24 @@ async def step_check_endpoint(
     return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
 
+def _pdf_error_response(data: dict) -> Response:
+    """The PDF endpoint's answer when there is no audit to render.
+
+    One mapping for every way the audit can arrive (run here, joined in
+    flight): a domain that does not exist is the request's problem, 400.
+    Everything else (the audit crashed or timed out, the server was busy,
+    DNS did not answer) is not, and says so with 503 and Retry-After.
+    """
+    code = data.get("error")
+    message = data.get("error_message") or "Audit could not complete. Please try again."
+    if code == "domain_not_found":
+        return Response(content=message, status_code=400, media_type="text/plain")
+    return Response(
+        content=message, status_code=503, media_type="text/plain",
+        headers={"Retry-After": "5" if code == "server_busy" else "60"},
+    )
+
+
 @app.get("/api/audit/{domain}/pdf", tags=["Audit"])
 async def audit_pdf(
     request: Request,
@@ -1608,11 +1626,7 @@ async def audit_pdf(
                            len(data.get("checks", [])), source="pdf",
                            status=log_status, error=log_error, cached=True)
                 if data.get("error"):
-                    return Response(
-                        content=data.get("error_message", "Audit failed"),
-                        status_code=400,
-                        media_type="text/plain",
-                    )
+                    return _pdf_error_response(data)
             else:
                 start = time.time()
                 # Same budget as /api/audit. Without it a slow domain requested
@@ -1627,23 +1641,19 @@ async def audit_pdf(
                     log.error("PDF audit failed for %s: %s", domain, str(e)[:200], exc_info=True)
                     _log_audit(request, domain, scope, round(time.time() - start, 2), 0,
                                source="pdf", status="error", error="server_error")
-                    raise HTTPException(status_code=500, detail="Audit failed: cannot generate PDF")
+                    return _pdf_error_response({"error": "server_error"})
                 elapsed = round(time.time() - start, 2)
                 log.info("PDF audit complete: %s -- %.2fs", domain, elapsed)
                 log_status, log_error = _audit_status(data)
                 _log_audit(request, domain, scope, elapsed, len(data.get("checks", [])),
                            source="pdf", status=log_status, error=log_error,
                            aprf=_aprf_log_state(data))
-                _set_cached(cache_key, data)
+                _store_result(cache_key, data)
                 _pdf_payload = data
 
         # Check for audit errors
         if data.get("error"):
-            return Response(
-                content=data.get("error_message", "Audit failed"),
-                status_code=400,
-                media_type="text/plain",
-            )
+            return _pdf_error_response(data)
 
         # Generate PDF (offloaded -- rendering is CPU-bound synchronous work)
         try:
