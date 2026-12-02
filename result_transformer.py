@@ -36,6 +36,7 @@ from spf_recursive import (is_broad_range, lookup_count_text, lookup_ratio_text,
 import plan_records
 from plan_records import dkim_selector_records
 from dmarc_tree_walk import _psl_org_domain, _tld_extract
+from dkim_formatter import dkim_key_usable
 
 # The tags RFC 9989 removed from DMARC (Appendix C.5.2). The one source for
 # every reader: the validator, the readiness verdict, the plan rows, the
@@ -1285,8 +1286,19 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
             # and under a plan telling the reader what to change.
             _auth_all_pass = all(check_map.get(n, {}).get("status") == "pass"
                                  for n in ("SPF", "DKIM", "DMARC"))
+            _dkim_card = check_map.get("DKIM", {})
             if _auth_all_pass:
                 deliverability_summary = "SPF, DKIM, and DMARC are set up correctly. Placement from here depends on reputation and engagement, which DNS cannot show."
+            elif _dkim_card.get("status") == "fail":
+                # A failed DKIM card is a key no receiver can use, or no key
+                # at the selector named. "All in place" counted it as working.
+                deliverability_summary = (
+                    "DKIM has a problem that needs fixing, so SPF, DKIM, and DMARC are "
+                    "not all in place yet. What to do lists the fix.")
+            elif _dkim_card.get("no_live_key"):
+                deliverability_summary = (
+                    "The DKIM selector you named is retired and signs nothing, so this "
+                    "audit did not see a working DKIM key. What to do lists what to check.")
             else:
                 deliverability_summary = "SPF, DKIM, and DMARC are all in place. What to do lists what to tighten."
         elif _assessed_auth:
@@ -2254,16 +2266,37 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
                                      "signed with it fails the signature check."),
                       "who": WHO_EMAIL_PROVIDER,
                       "impact": "The published key does not parse, so every message signed with that selector fails DKIM."})
+    # An RSA key under 1024 bits is rejected today (RFC 8301 section 3.2). It
+    # had the weak-key row, whose head ends "It still works."
+    _too_small = [k["selector"] for k in (dkim_deep or {}).get("keys", [])
+                  if k.get("too_small")]
+    if _too_small:
+        items.append({"priority": "critical", "protocol": "DKIM", "_kind": "dkim_weak",
+                      "_selectors": _too_small,
+                      "action": ("Replace the DKIM key that is too small with a 2048-bit key"
+                                 if len(_too_small) == 1 else
+                                 f"Replace the {len(_too_small)} DKIM keys that are too small "
+                                 "with 2048-bit keys"),
+                      "plain_head": _one_or_many(
+                          _too_small,
+                          "One of your email signing keys is too short. Receivers reject "
+                          "its signatures, so mail signed with it fails the signature check.",
+                          "of your email signing keys are too short. Receivers reject "
+                          "their signatures, so mail signed with them fails the signature check."),
+                      "who": WHO_EMAIL_PROVIDER,
+                      "impact": ("RFC 8301 section 3.2: receivers must not accept a signature "
+                                 "made with an RSA key under 1024 bits.")})
     if dkim_deep and dkim_deep.get("has_weak"):
         # Count the keys the analysis rated weak, so one 1024-bit key is not
         # reported as "keys". A key whose size was not read is not counted.
         _weak_n = sum(1 for k in dkim_deep.get("keys", [])
                       if k.get("rating") in ("red", "amber") and (k.get("bits") or 0) > 0
-                      and not k.get("revoked")) or 1
+                      and not k.get("revoked") and not k.get("too_small")) or 1
         items.append({"priority": "high", "protocol": "DKIM", "_kind": "dkim_weak",
                       "_selectors": [k["selector"] for k in dkim_deep.get("keys", [])
                                      if k.get("rating") in ("red", "amber")
-                                     and (k.get("bits") or 0) > 0 and not k.get("revoked")],
+                                     and (k.get("bits") or 0) > 0 and not k.get("revoked")
+                                     and not k.get("too_small")],
                       "action": ("Rotate the weak DKIM key to 2048-bit" if _weak_n == 1
                                  else f"Rotate {_weak_n} weak DKIM keys to 2048-bit"),
                       "plain_head": ("One of your email signing keys is shorter than "
@@ -7121,6 +7154,21 @@ def _split_dkim_selectors(found: List[Dict]) -> Tuple[List[Dict], List[Dict]]:
     return live, revoked
 
 
+def _usable_dkim_selectors(found: List[Dict]) -> List[Dict]:
+    """The selectors whose key a receiver can verify a signature against.
+
+    What every block outside the DKIM card counts as working DKIM (resilience,
+    the DMARC evaluation, the alignment cross-check, the summary). A live key
+    the card fails (it does not decode, it is under 1024 bits, or the record
+    makes receivers ignore it: dkim_formatter.dkim_key_usable) is published
+    and is no path to a DKIM pass. A selector carried without its record was
+    not read here, so nothing is held against it.
+    """
+    live, _revoked = _split_dkim_selectors(found)
+    return [sel for sel in live
+            if not sel.get("record") or dkim_key_usable(sel["record"])]
+
+
 def _dkim_retired_detail(selectors: List[Dict], business_risk) -> List[Dict]:
     """One info line per retired selector, with the revocation callout once.
 
@@ -7518,6 +7566,9 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
     details = []
     vendor_names = set()
     weak_keys: List[Tuple[str, int]] = []
+    # RSA keys under 1024 bits. Not weak: RFC 8301 section 3.2 forbids
+    # receivers from accepting their signatures, so they fail today.
+    too_small_keys: List[Tuple[str, int]] = []
     # Every key that failed to yield a size, whatever the reason. The three
     # reasons are distinguished in the detail line and the callout below.
     invalid_keys = []
@@ -7584,16 +7635,21 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
                 risks_called_out.add(risk_key)
             details.append(invalid_detail)
             invalid_keys.append(selector)
+        elif strength == "weak" and bits and bits < 1024:
+            # RFC 8301 section 3.2: verifiers MUST NOT treat a signature from
+            # an RSA key under 1024 bits as valid, so this one fails today.
+            # Red, like the other key no receiver may accept (h=sha1).
+            details.append({
+                "type": "error",
+                "text": (f"{selector}: {bits}-bit {key_analysis.get('key_type', 'RSA')} "
+                         f"key{f' ({vendor})' if vendor else ''}. {SUB1024_KEY}"),
+            })
+            too_small_keys.append((selector, bits))
         elif strength == "weak":
             weak_detail: Dict[str, Any] = {
                 "type": "warning",
                 "text": f"{selector}: {bits}-bit {key_analysis.get('key_type', 'RSA')} key ({f'{vendor}, ' if vendor else ''}upgrade recommended)",
             }
-            # RFC 8301 section 3.2: verifiers MUST NOT treat a signature from
-            # an RSA key under 1024 bits as valid, so this one fails today.
-            if bits and bits < 1024:
-                weak_detail["text"] = (f"{selector}: {bits}-bit {key_analysis.get('key_type', 'RSA')} "
-                                       f"key{f' ({vendor})' if vendor else ''}. {SUB1024_KEY}")
             # Only attach business_risk to the first weak-key detail to avoid
             # repeating the same callout once per selector.
             if not weak_keys:
@@ -7711,15 +7767,21 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
         details.append(_issue_to_detail(issue))
 
     # Verdict. Counts live keys: a retired selector is not a published key
-    # anyone can verify a signature against.
+    # anyone can verify a signature against. Neither is a live key the card
+    # fails as unusable, so when none of them works the verdict says so.
+    usable = _usable_dkim_selectors(found)
     verdict = f"{len(live)} DKIM public key{'s' if len(live) != 1 else ''} published in DNS"
+    if not usable:
+        verdict = ("1 DKIM public key published, but receivers cannot use it"
+                   if len(live) == 1 else
+                   f"{len(live)} DKIM public keys published, but receivers cannot use any of them")
 
     # Status
     status = "pass"
     if weak_keys or test_mode_keys or version_order_keys:
         status = "warn"
     if (invalid_keys or sha1_only_keys or duplicate_tag_keys or bad_version_keys
-            or unknown_type_keys or no_email_keys):
+            or unknown_type_keys or no_email_keys or too_small_keys):
         status = "fail"
     # Downgrade status if audit engine found errors or warnings
     if raw.get("syntax_errors") or any(i.get("severity") == "error" for i in raw.get("issues", [])):
@@ -7732,6 +7794,18 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
         f"Found <strong>{len(live)}</strong> live DKIM public key{'s' if len(live) != 1 else ''} "
         f"published in DNS."
     )
+    # "Live" means published and not revoked. A key receivers cannot use is
+    # counted there, so the sentence after it says how many work.
+    _broken_n = len(live) - len(usable)
+    if _broken_n and not usable:
+        explanation += (
+            " Receivers cannot use it, so no signature made with it can pass."
+            if len(live) == 1 else
+            " Receivers cannot use any of them, so no signature made with them can pass.")
+    elif _broken_n:
+        explanation += (
+            f" Receivers cannot use {_broken_n} of them, so signatures made with "
+            f"{'that key' if _broken_n == 1 else 'those keys'} fail.")
     if revoked:
         explanation += (
             (f" A further {len(revoked)} selectors publish an empty p=, which retires "
@@ -7783,6 +7857,14 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
             "<strong>h=sha256</strong>, or without the h= tag, which allows every hash. "
             "Your email provider's DKIM setup page gives the record to publish."
         )
+    elif too_small_keys:
+        _small = ", ".join(f"{sel} ({bits}-bit)" for sel, bits in too_small_keys)
+        fix = (
+            f"Replace <strong>{_e(_small)}</strong> with a 2048-bit RSA key. Receivers "
+            "reject signatures from RSA keys under 1024 bits (RFC 8301), so mail signed "
+            "with " + ("this key" if len(too_small_keys) == 1 else "these keys")
+            + " fails DKIM today. Your email provider's DKIM setup page generates the new key."
+        )
     elif version_order_keys:
         fix = (
             f"Move <strong>v=DKIM1</strong> to the start of "
@@ -7814,7 +7896,7 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
         # "A DKIM key is published" printed on failed cards whose keys no
         # receiver can use (SHA-1 only, bad v=, unknown k=, unparseable p=).
         _deliverability = None
-    elif weak_keys and any(bits and bits < 1024 for _sel, bits in weak_keys):
+    elif too_small_keys:
         _deliverability = SUB1024_KEY
     elif weak_keys:
         _sizes = sorted({bits for _sel, bits in weak_keys if bits})
@@ -7900,6 +7982,7 @@ def _build_dkim_key_analysis(raw: Dict) -> Optional[Dict]:
 
     keys = []
     has_weak = False
+    has_too_small = False
     has_revoked = False
     has_invalid = False
     has_unusable = False
@@ -7962,9 +8045,11 @@ def _build_dkim_key_analysis(raw: Dict) -> Optional[Dict]:
             has_weak = True
             all_strong = False
         elif bits > 0:
+            # Not "weak": receivers must not accept its signatures (RFC 8301
+            # section 3.2), so the plan says replace, not rotate when convenient.
             rating = "red"
             rating_label = SUB1024_KEY
-            has_weak = True
+            has_too_small = True
             all_strong = False
         else:
             rating = "amber"
@@ -8036,7 +8121,8 @@ def _build_dkim_key_analysis(raw: Dict) -> Optional[Dict]:
         # the shared rotation_guidance text below.
         if key_revoked:
             rotation_status = "Revoked"
-        elif strength == "invalid" or _unusable:
+        elif strength == "invalid" or _unusable or (
+                strength == "weak" and 0 < bits < 1024):
             rotation_status = "Replace"
         elif rating in ("red", "amber"):
             rotation_status = "Rotate"
@@ -8052,6 +8138,7 @@ def _build_dkim_key_analysis(raw: Dict) -> Optional[Dict]:
             "rotation_status": rotation_status,
             "revoked": key_revoked,
             "invalid": strength == "invalid" and not key_revoked,
+            "too_small": strength == "weak" and 0 < bits < 1024,
             "provider": provider,
             "tags": dkim_tags,
         })
@@ -8092,8 +8179,18 @@ def _build_dkim_key_analysis(raw: Dict) -> Optional[Dict]:
             "published, receivers discard or ignore the record, so every signature made "
             "with that selector fails verification."
         )
+    elif has_too_small:
+        _small = [k["selector"] for k in keys if k["too_small"]]
+        rotation = (
+            f"Replace {', '.join(_small)} with a 2048-bit key now. Receivers reject "
+            "signatures from RSA keys under 1024 bits (RFC 8301), so mail signed with "
+            "that selector fails DKIM today. Steps: 1) Generate a new key pair, "
+            "2) Publish the new public key under a new selector, 3) Configure the mail "
+            "server to sign with the new selector, 4) Empty the old key's p= to revoke it."
+        )
     elif has_weak:
-        weak_selectors = [k["selector"] for k in keys if k["rating"] in ("red", "amber")]
+        weak_selectors = [k["selector"] for k in keys
+                          if k["rating"] in ("red", "amber") and not k["too_small"]]
         rotation = (
             f"Rotate {', '.join(weak_selectors)} to 2048-bit. Steps: "
             "1) Generate new key pair, 2) Publish new public key under new selector, "
@@ -10535,7 +10632,9 @@ def _check_domain_features(raw_results: Dict, checks: List[Dict]) -> Dict[str, s
     # with no keys. google.com published five revoked selectors and nothing
     # live, and this row contradicted its own DKIM card two sections above.
     dkim_raw = raw_results.get("dkim", {})
-    found_selectors, _revoked = _split_dkim_selectors(
+    # Keys receivers can use only: a 2048-bit key they ignore (h=sha1, a
+    # repeated tag) is not a 2048-bit key in use.
+    found_selectors = _usable_dkim_selectors(
         dkim_raw.get("found_selectors", []) or []
     )
     has_2048 = False

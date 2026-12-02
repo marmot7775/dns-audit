@@ -138,7 +138,8 @@ from sendermap.model import Claim, Kind, Need, Role, SenderMap, Service, State, 
 from sendermap.setup import WORDS as SETUP_WORDS
 from sendermap_adapter import (MAP_THREADS, hosted_spf_service, map_dkim_providers,
                                map_senders, spf_hosts, spf_include)
-from dkim_formatter import analyze_dkim_key_strength
+from dkim_formatter import (DKIM_MULTIPLE_KEYS_TEXT, analyze_dkim_key_strength,
+                            dkim_key_records, dkim_key_usable)
 from anomaly_detector import detect_anomalies
 
 from dmarc_tree_walk import dmarc_tree_walk
@@ -6373,11 +6374,16 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         _xc_live_dkim, _xc_revoked_dkim = _split_dkim_selectors(
             _xc_dkim.get("found_selectors") or []
         )
-        _xc_has_dkim = bool(_xc_live_dkim)
+        # A live key the DKIM card fails as unusable (it does not decode, it
+        # is under 1024 bits, receivers ignore the record) is no DKIM path.
+        from result_transformer import _usable_dkim_selectors
+        _xc_has_dkim = bool(_usable_dkim_selectors(_xc_dkim.get("found_selectors") or []))
         # True only when this audit actually settled the question. Probing
         # cannot prove absence, so "no DKIM" is only assertable when the
-        # operator named a selector and it did not resolve.
-        _xc_dkim_confirmed_absent = bool(_xc_dkim.get("selector_not_found"))
+        # operator named a selector and it did not resolve, or when every
+        # key found is one no receiver can use.
+        _xc_dkim_confirmed_absent = (bool(_xc_dkim.get("selector_not_found"))
+                                     or (bool(_xc_live_dkim) and not _xc_has_dkim))
         _xc_dkim_unconfirmed = not _xc_has_dkim and not _xc_dkim_confirmed_absent
         _xc_enforcing = _xc_policy in ("quarantine", "reject")
 
@@ -6414,8 +6420,11 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                     _xc_details.append({
                         "type": "warning",
                         "text": (
-                            "Strict DKIM alignment (adkim=s) is set but the selector you "
-                            "supplied publishes no key. DMARC can only pass via SPF "
+                            "Strict DKIM alignment (adkim=s) is set but "
+                            + ("the DKIM key found is one receivers cannot use"
+                               if _xc_live_dkim else
+                               "the selector you supplied publishes no key")
+                            + ". DMARC can only pass via SPF "
                             "alignment. If mail forwarding breaks SPF, messages will fail DMARC"
                         ),
                     })
@@ -6457,7 +6466,9 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                         # attach_reject_dkim_note); kept at p=quarantine.
                         "xc": "spf_only_path",
                         "text": (
-                            "DMARC enforcement relies solely on SPF (no DKIM detected). "
+                            "DMARC enforcement relies solely on SPF ("
+                            + ("no usable DKIM key" if _xc_live_dkim else "no DKIM detected")
+                            + "). "
                             "Adding DKIM provides a second authentication path that survives mail forwarding"
                         ),
                     })
@@ -6506,7 +6517,8 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
     # "assessed" when the sender map finished, "unavailable" when it ran out
     # of time or failed (the panel then reads like a DKIM card whose lookup
     # did not complete), None when the scope has no email checks.
-    vendors = _format_vendors(sender_map)
+    vendors = _format_vendors(sender_map,
+                              _unusable_dkim_names(raw_results.get("dkim"), domain))
     vendors_status = None
     if _map_in_scope:
         vendors_status = "assessed" if sender_map is not None else "unavailable"
@@ -6999,7 +7011,20 @@ def _setup_missing(service: Service, receiving_only: bool = False,
     return missing
 
 
-def _format_vendors(sender_map: Optional[SenderMap]) -> List[Dict]:
+def _unusable_dkim_names(raw_dkim: Optional[Dict], domain: str) -> Set[str]:
+    """The selector names whose key the DKIM check read and receivers cannot
+    use (dkim_formatter.dkim_key_usable), as "<selector>._domainkey.<domain>".
+    The sender map credits a service with the key at such a name; the vendor
+    panel reads this to say the key is not a working one."""
+    return {
+        f"{sel['selector']}._domainkey.{domain}".lower()
+        for sel in _live_dkim_selectors(raw_dkim)
+        if sel.get("selector") and sel.get("record") and not dkim_key_usable(sel["record"])
+    }
+
+
+def _format_vendors(sender_map: Optional[SenderMap],
+                    unusable_keys: Optional[Set[str]] = None) -> List[Dict]:
     """The vendor panel's rows, one per service in the sender map.
 
     Each row keeps the fields the page and the PDF read: name, category,
@@ -7008,6 +7033,11 @@ def _format_vendors(sender_map: Optional[SenderMap]) -> List[Dict]:
     carries every claim with the record it shows, the record that decided
     the tier first. Account only and reporting services list nothing
     missing: a token or a report address says nothing about a setup.
+
+    unusable_keys names the DKIM keys the DKIM card fails as unusable
+    (_unusable_dkim_names). The map sees a key at the name and calls the
+    setup complete, so a sender whose key is one of them gets a line saying
+    the key does not work.
     """
     if sender_map is None:
         return []
@@ -7045,6 +7075,14 @@ def _format_vendors(sender_map: Optional[SenderMap]) -> List[Dict]:
                                        signing_only=signing_only)
                         if role == "sender" else []),
         })
+        if role == "sender":
+            for name in dict.fromkeys(
+                    c.evidence.name.lower() for c in claims
+                    if c.kind in (Kind.DKIM_CNAME, Kind.DKIM_NAME)):
+                if name in (unusable_keys or ()):
+                    vendors[-1]["missing"].append(
+                        f"The DKIM key for {service.name} at {name} is one receivers "
+                        "cannot use. See the DKIM card.")
     # Strongest tier first; reporting services last.
     return sorted(vendors, key=lambda v: (v["role"] == "reporting",
                                           VENDOR_TIERS.index(v["tier"]) if v["tier"] else len(VENDOR_TIERS),
@@ -7178,10 +7216,14 @@ def _build_resilience_analysis(
     # A selector publishing an empty p= is a retired key, not a working one.
     # Counting those as detected told a domain with four revoked selectors and
     # nothing live that it had "broad coverage across multiple email services".
-    from result_transformer import _split_dkim_selectors
-    found_selectors, revoked_selectors = _split_dkim_selectors(
+    from result_transformer import _split_dkim_selectors, _usable_dkim_selectors
+    _live_selectors, revoked_selectors = _split_dkim_selectors(
         raw_dkim.get("found_selectors") or []
     )
+    # Detected means a key receivers can verify against. A live key the DKIM
+    # card fails as unusable is a broken path, not a second one.
+    found_selectors = _usable_dkim_selectors(raw_dkim.get("found_selectors") or [])
+    _broken_selectors = [s for s in _live_selectors if s not in found_selectors]
     dkim_tested = "dkim" in raw_results
     dkim_timed_out = raw_dkim.get("timed_out", False) or any(
         c.get("name") == "DKIM" and "timed out" in (c.get("verdict") or "").lower()
@@ -7227,6 +7269,25 @@ def _build_resilience_analysis(
             "DKIM signs each message with a cryptographic signature that travels with the email. "
             "Unlike SPF, DKIM survives forwarding because the signature is attached to the message itself, "
             f"not tied to the sending server's IP. {sel_list}"
+        )
+    elif _broken_selectors:
+        # Keys are published and none of them can verify a signature.
+        dkim_status = "broken"
+        _n = len(_broken_selectors)
+        _names = ", ".join(s.get("selector", "") for s in _broken_selectors if s.get("selector"))
+        dkim_note = (
+            f"{'A DKIM key is' if _n == 1 else f'{_n} DKIM keys are'} published"
+            f"{f' ({_names})' if _names else ''}, but receivers cannot use "
+            f"{'it' if _n == 1 else 'them'}, so no signature made with "
+            f"{'it' if _n == 1 else 'them'} can pass. The DKIM card says what is wrong. "
+            "Until it is fixed, DKIM is not a working path to DMARC alignment."
+        )
+    elif raw_dkim.get("wildcard_detected"):
+        dkim_status = "inconclusive"
+        dkim_note = (
+            "DKIM selector names were not looked up, because a wildcard DNS record on "
+            "this domain answers every selector name with a key. This audit did not "
+            "establish whether DKIM is in use."
         )
     elif revoked_selectors:
         # Retired keys and nothing live. Not detected, but not absent either:
@@ -7440,7 +7501,10 @@ def _build_resilience_analysis(
     elif spf_status == "broken" and not dkim_functional:
         level = "low"
         summary = (
-            "SPF is broken (PermError) and no DKIM was detected. This domain has no reliable "
+            "SPF is broken (PermError) and "
+            + ("the DKIM key found is one receivers cannot use"
+               if dkim_status == "broken" else "no DKIM was detected")
+            + ". This domain has no reliable "
             "path to DMARC pass. Messages may be rejected or junked depending on the DMARC policy."
         )
         # A PermError is not always a lookup overflow: two SPF records, a
@@ -7511,6 +7575,19 @@ def _build_resilience_analysis(
         risk = (
             "Publishing an SPF record would add a second alignment path. While DKIM alone can satisfy "
             "DMARC, having both provides redundancy if one mechanism fails for a given message."
+        )
+    elif dkim_status == "broken" and spf_functional:
+        # A key is published and no receiver can use it: one path, not two,
+        # and not the "could not be confirmed" wording below either.
+        level = "moderate"
+        summary = (
+            "SPF is functional. The DKIM key this audit found is one receivers cannot "
+            "use, so it adds no second path to DMARC alignment."
+        )
+        risk = (
+            "Fix the DKIM key shown on the DKIM card. Until then mail signed with it "
+            "depends on SPF alone, and SPF breaks when mail is forwarded, so under an "
+            "enforcing DMARC policy forwarded mail can be rejected or sent to spam."
         )
     elif dkim_inconclusive and spf_functional and dmarc_enforcing:
         # Unknown, not weak. DKIM selectors cannot be enumerated from outside,
