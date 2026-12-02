@@ -75,6 +75,14 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
   services listed and no missing records claimed.
 
 ### Changed
+- sendermap 0.1.15 (was 0.1.13). Who sends as you knows seven more
+  services (SendCloud, Alibaba Cloud Direct Mail, Alibaba Mail, KnowBe4, Adobe
+  Journey Optimizer, Vero and GreenArrow) and 23 more patterns, among them
+  DKIM selector names for Amazon SES, Customer.io, Mailchimp, Postmark,
+  SendGrid and Zendesk. It needs dnspython 2.9.2 or later, which fixes
+  excessive memory and CPU use on a hostile DNS answer. The allbirds.com
+  recording in tests/fixtures/sendermap gained the 31 answers the new release
+  asks for, filled live on 2026-12-02.
 - sendermap 0.1.13 (was 0.1.11). Who sends as you shows its new risks under
   Across the domain: a bare `all`, or an SPF term matching every IPv4 or IPv6
   address, authorizes every server. A report address outside the domain is
