@@ -75,7 +75,7 @@ def test_dmarc_edits_to_one_record_are_one_entry_with_every_edit():
     two = dict(plan_records.parse_tags(second["value"]))
     assert one["rua"] == rua and one["sp"] == "none" and "pct" not in one
     assert "enforcing" not in first
-    assert second["value"] == f"v=DMARC1; p=reject; sp=reject; rua={rua}"
+    assert two == {"v": "DMARC1", "p": "reject", "sp": "reject", "rua": rua}
     assert second["enforcing"] and first["step"] < second["step"]
     assert len(first["actions"]) + len(second["actions"]) == 3
 
