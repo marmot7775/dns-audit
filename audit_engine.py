@@ -5881,6 +5881,21 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
     receives_no_mail = _receives_no_mail(raw_results.get("mx"), raw_results.get("spf"))
     sends_no_mail = _sends_no_mail(raw_results.get("mx"), raw_results.get("spf"))
 
+    # A null MX beside an SPF record that authorizes a sender: the domain
+    # sends mail from an address that cannot take a reply or a bounce.
+    # RFC 7505 section 4.2 says such a domain SHOULD NOT publish a null MX
+    # and "risks having its mail rejected". A note on the card, not a grade:
+    # the null MX itself is published correctly.
+    if _publishes_null_mx(raw_results.get("mx")) and _has_sending_spf(raw_results.get("spf")):
+        for check in checks:
+            if check.get("name") == "MX Records" and check.get("status") == "pass":
+                check["details"].append({"type": "info", "text": (
+                    "This domain's SPF record authorizes a sender, so it appears to "
+                    "send mail, and its null MX says replies and bounces to that mail "
+                    "cannot be delivered. Some receivers refuse mail whose sender "
+                    "address cannot receive: RFC 7505 section 4.2 says a domain used "
+                    "in sender addresses should not publish a null MX.")})
+
     # DNSSEC is hoisted out of Phase 2 because DANE needs its verdict.
     #
     # DANE used to read it from a dict(raw_results) snapshot taken here, while
@@ -6729,12 +6744,18 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                 break
 
     raw_mx = raw_results.get("mx", {})
+    # MX records this audit read. An unread MX (mx_unread) is False here: the
+    # anomalies and the plan rows below need MX hosts that were seen.
     has_mx = bool(raw_mx.get("records")) or bool(raw_mx.get("mx_details"))
+    # The banner flag (is_defensive) counts signals; this is the narrower
+    # fact the texts need. A null MX speaks for receiving only (RFC 7505), so
+    # a null MX domain with a sending SPF record still sends mail.
+    no_mail_domain = is_defensive and sends_no_mail
     _notify("Scoring")
 
     # --- Anomaly Detection ("What's Unusual") ---
     try:
-        anomalies = detect_anomalies(raw_results, has_mx, is_defensive, tree_walk=tree_walk_result)
+        anomalies = detect_anomalies(raw_results, has_mx, no_mail_domain, tree_walk=tree_walk_result)
     except Exception:
         log.debug("Anomaly detection failed", exc_info=True)
         anomalies = []
@@ -6742,7 +6763,7 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
     # --- Authentication Resilience Analysis ---
     try:
         resilience_result = _build_resilience_analysis(raw_results, checks, has_mx or mx_unread,
-                                                       is_defensive, tree_walk=tree_walk_result)
+                                                       no_mail_domain, tree_walk=tree_walk_result)
     except Exception:
         log.debug("Resilience analysis failed", exc_info=True)
         resilience_result = None
@@ -6893,10 +6914,10 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         "resilience": resilience_result,
         "security_roadmap": _roadmap,
         "executive_summary": build_executive_summary(checks, _roadmap,
-                                                     is_no_mail=is_defensive, scope=scope),
+                                                     is_no_mail=no_mail_domain, scope=scope),
         # Gmail, Yahoo and Microsoft sender requirements (2026-10-25); None
         # when this run did not read SPF, DKIM and DMARC.
-        "sender_requirements": (None if is_defensive else build_sender_requirements(checks)),
+        "sender_requirements": (None if no_mail_domain else build_sender_requirements(checks)),
         # The DNS host and its steps for adding a record (dns_hosts.py), or
         # None when the nameservers do not all belong to one known host.
         "dns_host": _dns_host(domain, raw_results),
@@ -7355,17 +7376,50 @@ def _build_resilience_analysis(
     }
 
     # -- Non-mail domain: short-circuit --
-    if is_defensive:
-        return {
-            "level": "high",
-            "summary": (
-                "This domain is configured to not send email. "
-                "SPF authorizes no senders and DMARC policy instructs receivers to reject "
+    # is_defensive is the caller's "declares it sends no mail", which a null
+    # MX domain with a sending SPF record is not. The text is built from the
+    # records read: only a published reject policy is called one.
+    if is_defensive and not (spf_unavailable or dmarc_unavailable):
+        _declares = (
+            "Its SPF record authorizes no senders" if _publishes_null_spf(raw_spf)
+            else "It publishes a null MX and no SPF record that authorizes a sender"
+        )
+        _lead = "This domain is set up to send no email. "
+        if dmarc_status == "reject":
+            level = "high"
+            summary = (
+                f"{_lead}{_declares}, and its DMARC policy tells receivers to reject "
                 "any message claiming to be from this domain."
-            ),
-            "mechanisms": mechanisms,
-            "risk": "Low risk. All email from this domain will be rejected by compliant receivers.",
-        }
+            )
+            risk = ("Low risk. Mail claiming to be from this domain fails authentication, "
+                    "and receivers that honor DMARC reject it.")
+        elif dmarc_status == "quarantine":
+            level = "moderate"
+            summary = (
+                f"{_lead}{_declares}, and its DMARC policy is p=quarantine, so mail "
+                "claiming to be from this domain goes to spam instead of being rejected."
+            )
+            risk = ("This domain sends nothing, so no real mail is at stake. Move the "
+                    "DMARC policy to p=reject so forged mail is refused outright.")
+        elif dmarc_status == "none":
+            level = "low"
+            summary = (
+                f"{_lead}{_declares}, but its DMARC policy is p=none, which asks "
+                "receivers to take no action on mail that fails. Mail forged in this "
+                "domain's name can still be delivered."
+            )
+            risk = ("This domain sends nothing, so no real mail is at stake. Move the "
+                    "DMARC policy to p=reject so forged mail is refused.")
+        else:
+            level = "none"
+            summary = (
+                f"{_lead}{_declares}, but there is no DMARC record, so receivers have "
+                "no policy for mail that claims to be from this domain. A message with "
+                "a forged From address can still be delivered."
+            )
+            risk = ("Publish a DMARC record at p=reject. This domain sends nothing, so "
+                    "no real mail is at stake and there is no need to start at p=none.")
+        return {"level": level, "summary": summary, "mechanisms": mechanisms, "risk": risk}
 
     # -- Derive resilience level and risk text --
     spf_functional = spf_status == "pass"
