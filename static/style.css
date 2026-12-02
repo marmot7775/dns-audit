@@ -1578,7 +1578,9 @@ main {
 }
 
 .rtc-copy-all:focus-visible,
-.rtc-rerun:focus-visible {
+.rtc-rerun:focus-visible,
+.ct-late-open:focus-visible,
+.rtc-head:focus-visible {
     outline: 2px solid var(--border-focus);
     outline-offset: 2px;
 }
@@ -1684,6 +1686,8 @@ main {
 }
 
 .rtc-check:disabled,
+.rtc-check[aria-disabled="true"],
+.rtc-check[aria-disabled="true"]:hover,
 .rtc-next:disabled {
     cursor: not-allowed;
     background: var(--surface);

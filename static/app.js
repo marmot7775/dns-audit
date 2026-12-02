@@ -4149,7 +4149,7 @@ function _rcRow(e, last) {
     const by = e.by ? `<p class="rtc-note">Published by ${escapeHtml(e.by)}, not by you.</p>` : '';
     const notes = (e.notes || []).map(n => `<p class="rtc-note">${escapeHtml(n)}</p>`).join('');
     return `<li class="rtc-row" data-rtc-step="${e.step}">
-        <div class="rtc-head">
+        <div class="rtc-head" tabindex="-1">
             <span class="rtc-step" aria-label="Step ${e.step}">${e.step}</span>
             <span class="rtc-op rtc-op-${escapeHtml(e.op)}">${op}</span>
             <span class="rtc-type">${escapeHtml(e.type)}</span>
@@ -4281,6 +4281,10 @@ function wireStepper(block, data) {
     // 'todo', 'live', 'published' (confirmed by hand), 'skipped', 'not_yet', 'unavailable'
     const state = entries.map(() => 'todo');
     const confirmed = entries.map(() => false);
+    // The blocker sentence last written to each row's result line, so it can
+    // be taken away once its condition is met.
+    const blocked = entries.map(() => '');
+    const busy = entries.map(() => false);
     let current = 0;
     let all = false;
     const done = i => ['live', 'published', 'skipped'].includes(state[i]);
@@ -4309,12 +4313,27 @@ function wireStepper(block, data) {
             if (back) back.hidden = i === 0 || all;
             if (next) next.hidden = all;
             const result = row.querySelector('[data-rtc-result]');
-            if (result && b && state[i] === 'todo') result.textContent = b;
+            if (result && state[i] === 'todo') {
+                if (b) {
+                    result.textContent = b;
+                    blocked[i] = b;
+                } else if (blocked[i]) {
+                    if (result.textContent === blocked[i]) result.textContent = '';
+                    blocked[i] = '';
+                }
+            }
         });
         const doneCount = state.filter((_, i) => done(i)).length;
         progress.textContent = all
             ? `${doneCount} of ${entries.length} steps done.`
             : `Step ${current + 1} of ${entries.length}. ${doneCount} done.`;
+    };
+    // Moving to another step hides the row that held the focused button.
+    // Focus goes to the new step's heading line, not to the top of the page.
+    const focusStep = i => {
+        const head = rows[i].querySelector('.rtc-head');
+        if (head) head.focus({ preventScroll: true });
+        rows[i].scrollIntoView({ block: 'nearest' });
     };
     const say = (i, text, cls) => {
         const r = rows[i].querySelector('[data-rtc-result]');
@@ -4328,17 +4347,21 @@ function wireStepper(block, data) {
         if (confirm) confirm.addEventListener('change', () => { confirmed[i] = confirm.checked; paint(); });
         const check = q('[data-rtc-check]');
         if (check && e.checkable) check.addEventListener('click', async () => {
-            if (blocker(i)) return;
-            check.disabled = true;
+            if (blocker(i) || busy[i]) return;
+            // Not the disabled attribute: a disabled button loses keyboard
+            // focus, and it would not come back when the answer arrives.
+            busy[i] = true;
+            check.setAttribute('aria-disabled', 'true');
             say(i, 'Looking it up now, with no saved answer.', '');
             const res = await checkStep(data.domain, e);
+            busy[i] = false;
+            check.removeAttribute('aria-disabled');
             state[i] = res.state === 'live' ? 'live' : res.state === 'not_yet' ? 'not_yet' : 'unavailable';
             const found = (res.found || []).length
                 ? ` Published now: ${res.found.join(' | ')}` : '';
             say(i, `${res.state === 'live' ? 'Live. ' : res.state === 'not_yet' ? 'Not yet. ' : 'Not checked. '}${res.note || ''}${res.state === 'live' ? '' : found}`,
                 res.state === 'live' ? 'rtc-live' : 'rtc-notyet');
             paint();
-            check.disabled = !!blocker(i);
         });
         const pub = q('[data-rtc-published]');
         if (pub) pub.addEventListener('click', () => {
@@ -4350,13 +4373,13 @@ function wireStepper(block, data) {
         const next = q('[data-rtc-next]');
         if (next) next.addEventListener('click', () => {
             if (!done(i)) return;
-            if (i + 1 < rows.length) { current = i + 1; paint(); rows[current].scrollIntoView({ block: 'nearest' }); }
+            if (i + 1 < rows.length) { current = i + 1; paint(); focusStep(current); }
             else { say(i, 'That was the last step. Run this audit again to see the whole result.', 'rtc-live'); }
         });
         const back = q('[data-rtc-back]');
-        if (back) back.addEventListener('click', () => { if (i > 0) { current = i - 1; paint(); } });
+        if (back) back.addEventListener('click', () => { if (i > 0) { current = i - 1; paint(); focusStep(current); } });
         const skip = q('[data-rtc-skip]');
-        if (skip) skip.addEventListener('click', () => { state[i] = 'skipped'; paint(); if (i + 1 < rows.length) { current = i + 1; paint(); } });
+        if (skip) skip.addEventListener('click', () => { state[i] = 'skipped'; paint(); if (i + 1 < rows.length) { current = i + 1; paint(); focusStep(current); } });
     });
     if (showAll) showAll.addEventListener('click', () => {
         all = !all;
