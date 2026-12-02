@@ -138,8 +138,16 @@ def test_a_declination_record_has_no_dmarc_prerequisite(monkeypatch):
 
 def test_a_declination_under_no_dmarc_is_never_red(audit):
     card = _card(audit, ORG, {}, {ORG: "v=BIMI1; l=; a=;"})
-    assert card["status"] != "fail", card["details"]
-    assert "DMARC" not in (card["fix"] or "")
+    assert card["status"] == "absent", card["details"]
+    assert card["pill_label"] == "Declined"
+    assert card["fix"] is None
+
+
+def test_an_inherited_declination_names_the_record_that_declines(audit):
+    card = _card(audit, SUB, {ORG: "v=DMARC1; p=reject"}, {ORG: "v=BIMI1; l=; a=;"})
+    assert card["pill_label"] == "Declined"
+    assert f"default._bimi.{ORG}<" in card["explanation"]
+    assert f"default._bimi.{SUB}<" not in card["explanation"]
 
 
 def test_a_record_with_a_logo_still_needs_dmarc(audit):

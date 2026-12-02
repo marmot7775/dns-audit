@@ -9050,7 +9050,7 @@ def transform_bimi(raw: Dict, domain: str, has_mx: bool = True, non_mail: bool =
             "configured": False,
             "declined": True,
             "explanation": (
-                f"The record at <strong>default._bimi.{_e(domain)}</strong> publishes no logo "
+                f"The record at <strong>default._bimi.{_e(raw.get('inherited_from') or domain)}</strong> publishes no logo "
                 "and no certificate. That is a BIMI declination: the domain states that it "
                 "does not want a brand logo shown. BIMI is a brand recognition feature, not "
                 "a security protocol, so nothing here needs fixing."
