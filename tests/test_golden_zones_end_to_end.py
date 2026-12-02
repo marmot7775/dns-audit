@@ -23,6 +23,7 @@ The whole module runs offline in well under a second per audit.
 import base64
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -56,12 +57,15 @@ BIMI_LOGO = (
     'width="96" height="96" viewBox="0 0 96 96">'
     '<title>Wellrun</title><rect width="96" height="96" fill="#123456"/></svg>'
 )
+# Dates relative to today: a fixed not_after expired on 2026-12-01 and turned
+# this fixture's one active certificate into zero, failing CI on every PR.
+_NOW = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
 CT_CERTS = [{
     "issuer_name": "C=US, O=Let's Encrypt, CN=R11",
     "common_name": "wellrun.test",
     "name_value": "wellrun.test\nwww.wellrun.test",
-    "not_before": "2026-07-01T00:00:00",
-    "not_after": "2026-12-01T00:00:00",
+    "not_before": (_NOW - timedelta(days=30)).isoformat(),
+    "not_after": (_NOW + timedelta(days=60)).isoformat(),
     "id": 1,
 }]
 
