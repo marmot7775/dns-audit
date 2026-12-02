@@ -30,6 +30,10 @@ def test_api_health_verifies_dns_resolution(monkeypatch):
     body = response.json()
     # A live count, so only its type is fixed.
     assert isinstance(body.pop("threads"), int)
+    # Live audit log fields: the age depends on when a line was last written.
+    age = body.pop("audit_log_age_s")
+    assert age is None or isinstance(age, int)
+    assert isinstance(body.pop("audit_log_write_errors"), int)
     assert body == {
         "status": "ok",
         "dns_resolution": "working",
