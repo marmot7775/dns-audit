@@ -63,11 +63,21 @@ def test_dmarc_edits_to_one_record_are_one_entry_with_every_edit():
                 "tag_breakdown": {"config_warnings": [{"title": "No aggregate reporting"}],
                                   "health": {"status": "compatible", "reasons": []}}})
     assert len(_rows(rm, "DMARC")) == 3
-    [entry] = _entries(rm, "DMARC")
-    assert entry["op"] == "replace" and entry["type"] == "TXT"
-    assert entry["host"] == f"_dmarc.{D}"
-    assert entry["value"] == f"v=DMARC1; p=reject; sp=reject; rua=mailto:REPLACE-WITH-YOUR-ADDRESS@{D}"
-    assert len(entry["actions"]) == 3 and len(entry["why"]) == 3
+    # The report address goes out first at the published policy; raising sp
+    # is a move to enforcement and waits for the reports, carrying every
+    # earlier edit (test_change_set_rua_before_enforcement).
+    first, second = _entries(rm, "DMARC")
+    for entry in (first, second):
+        assert entry["op"] == "replace" and entry["type"] == "TXT"
+        assert entry["host"] == f"_dmarc.{D}"
+    rua = f"mailto:REPLACE-WITH-YOUR-ADDRESS@{D}"
+    one = dict(plan_records.parse_tags(first["value"]))
+    two = dict(plan_records.parse_tags(second["value"]))
+    assert one["rua"] == rua and one["sp"] == "none" and "pct" not in one
+    assert "enforcing" not in first
+    assert second["value"] == f"v=DMARC1; p=reject; sp=reject; rua={rua}"
+    assert second["enforcing"] and first["step"] < second["step"]
+    assert len(first["actions"]) + len(second["actions"]) == 3
 
 
 def test_missing_dmarc_offers_the_first_record():
