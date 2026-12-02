@@ -300,7 +300,9 @@ def analyze_dkim_key_strength(dkim_record: str) -> Dict:
     conditions: 'no_key' (no p= tag at all), 'revoked' (an empty p=, which is
     the only one that actually means revocation) and 'undecodable' (a p= that
     will not parse as a public key). Callers select their explanation on this
-    rather than assuming a revocation.
+    rather than assuming a revocation. A fourth reason, 'malformed', is a p=
+    with characters base64 does not have: junk inside the key, or quotation
+    marks published as part of the value.
     """
     result = {
         'key_type': 'Unknown',
@@ -325,6 +327,30 @@ def analyze_dkim_key_strength(dkim_record: str) -> Dict:
         result['status'] = 'invalid'
         result['reason'] = 'revoked'
         result['warning'] = 'Empty public key (p=): this key is revoked'
+        return result
+
+    # base64.b64decode drops characters outside the alphabet unless told to
+    # validate, so a key with junk in it, or one published with its quotation
+    # marks as data, decoded to a healthy 2048-bit key. A receiver that follows
+    # section 6.1.2 ignores the record.
+    if not _BASE64_KEY.fullmatch(key_data):
+        result['status'] = 'invalid'
+        result['reason'] = 'malformed'
+        _whole = (dkim_record or "").strip()
+        if _whole[:1] in _QUOTE_CHARS or _whole[-1:] in _QUOTE_CHARS:
+            result['warning'] = (
+                'The record is published with quotation marks as part of its '
+                'value, so receivers cannot read the key. Remove the quotation '
+                'marks from the value at your DNS host'
+            )
+        else:
+            _bad = sorted(set(re.sub(r"[A-Za-z0-9+/=]", "", key_data)))
+            result['warning'] = (
+                'The p= value has characters a DKIM key cannot contain'
+                + (f" ({' '.join(_bad[:5])})" if _bad else " (an = sign inside the key)")
+                + ', so receivers ignore the key. Republish it exactly as your '
+                'email provider gives it'
+            )
         return result
 
     # Check Ed25519 (all records have a non-empty p= at this point).
