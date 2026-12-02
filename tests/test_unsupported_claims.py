@@ -208,5 +208,6 @@ def test_no_mx_no_spf_resilience_is_not_applicable(audit):
     res = result["resilience"]
 
     assert res["level"] == "not_applicable"
-    assert res["summary"] == ("This domain does not send or receive mail. Publish v=spf1 -all "
-                              "and a DMARC record at p=reject to stop others sending as it.")
+    assert res["summary"] == ("This domain has no MX records and no SPF record, so it does "
+                              "not appear to send mail. Publish v=spf1 -all and a DMARC "
+                              "record at p=reject to stop others sending as it.")

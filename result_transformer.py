@@ -6505,11 +6505,12 @@ def transform_spf(raw: Dict, has_mx: bool = True) -> Dict:
             "read the TXT records at the target."
         )
     elif not record and not has_mx:
-        # No MX says nothing about outbound mail: send-only domains have none.
+        # No MX says nothing about outbound mail: send-only domains have
+        # none. It does not settle inbound either: without MX, mail goes to
+        # the domain's own address (RFC 5321 section 5.1).
         explanation = (
-            "No SPF record found. This domain has no MX records, so it does not "
-            "receive email. If it sends none either, publish "
-            "<strong>v=spf1 -all</strong> to say so."
+            "No SPF record found, and this domain has no MX records. If it sends "
+            "no email, publish <strong>v=spf1 -all</strong> to say so."
         )
     elif not record:
         explanation = (
@@ -6601,7 +6602,7 @@ def transform_spf(raw: Dict, has_mx: bool = True) -> Dict:
         status = "pass"
     elif not record and not has_mx:
         details.append({"type": "info", "text": "No SPF record and no MX records"})
-        details.append({"type": "info", "text": "This domain does not appear to send or receive email"})
+        details.append({"type": "info", "text": "This domain does not appear to send email"})
         status = "warn"
     elif not record:
         # No SPF record but domain has MX (sends/receives mail) -- critical failure

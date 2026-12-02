@@ -7164,8 +7164,8 @@ def _build_resilience_analysis(
         # lookup that timed out is not "no MX": it falls through to missing.
         spf_status = "no_mail"
         spf_note = (
-            "No SPF record and no MX records. This domain does not appear to send or "
-            "receive email, so SPF has nothing to authorize."
+            "No SPF record and no MX records. This domain does not appear to send "
+            "email, so SPF has nothing to authorize."
         )
     else:
         spf_status = "missing"
@@ -7415,13 +7415,16 @@ def _build_resilience_analysis(
             "SPF and DKIM are not required because this subdomain does not send email."
         )
     elif not has_mx and spf_status == "no_mail":
-        # No MX and no SPF: the domain sends and receives nothing, so SPF
-        # includes and DKIM keys are the wrong advice. The one thing that
-        # matters is stopping others from sending as it.
+        # No MX and no SPF: nothing says the domain sends, so SPF includes
+        # and DKIM keys are the wrong advice. The one thing that matters is
+        # stopping others from sending as it. Nothing is said about
+        # receiving: with no MX, mail still goes to the domain's own address
+        # (RFC 5321 section 5.1).
         level = "not_applicable"
         summary = (
-            "This domain does not send or receive mail. Publish v=spf1 -all and a DMARC "
-            "record at p=reject to stop others sending as it."
+            "This domain has no MX records and no SPF record, so it does not appear to "
+            "send mail. Publish v=spf1 -all and a DMARC record at p=reject to stop "
+            "others sending as it."
         )
         risk = ""
     elif dmarc_status == "missing":

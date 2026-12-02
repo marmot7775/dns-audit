@@ -237,12 +237,34 @@ def check_mx(domain: str, executor=None) -> Dict[str, Any]:
 
     if not raw_mx:
         result["status"] = "warning"
-        result["issues"].append(_make_issue(
-            "warning", "No MX records found",
-            f"No MX records for {domain}. Senders fall back to the domain's A or AAAA "
-            "record (RFC 5321 section 5.1), so mail is still attempted if that host runs SMTP.",
-            "Mail arrives at the A record host, or bounces if nothing listens there.",
-            "Add at least one MX record."))
+        # RFC 5321 section 5.1: with no MX the domain itself is the implicit
+        # MX, which needs an A or AAAA record at the name. True, False, or
+        # None when that lookup did not complete.
+        _apex = [_resolve_addresses(domain, t) for t in ("A", "AAAA")]
+        if any(_apex):
+            result["apex_has_address"] = True
+            result["issues"].append(_make_issue(
+                "warning", "No MX records found",
+                f"No MX records for {domain}. Senders fall back to the domain's A or AAAA "
+                "record (RFC 5321 section 5.1), so mail is still attempted if that host runs SMTP.",
+                "Mail arrives at the A record host, or bounces if nothing listens there.",
+                "Add at least one MX record."))
+        elif None in _apex:
+            result["apex_has_address"] = None
+            result["issues"].append(_make_issue(
+                "warning", "No MX records found",
+                f"No MX records for {domain}. Senders fall back to the domain's A or AAAA "
+                "record when it has one (RFC 5321 section 5.1). That address lookup did not "
+                "complete, so this audit cannot say whether mail is still attempted.",
+                "", "Add at least one MX record."))
+        else:
+            result["apex_has_address"] = False
+            result["issues"].append(_make_issue(
+                "warning", "No MX records found",
+                f"No MX records for {domain}, and no A or AAAA record either, so senders "
+                "have no host to deliver to (RFC 5321 section 5.1). Mail to this domain bounces.",
+                "The domain cannot receive email.",
+                "Add at least one MX record."))
         return result
 
     raw_mx.sort(key=lambda x: x[0])
