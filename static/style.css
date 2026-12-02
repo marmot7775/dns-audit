@@ -4679,8 +4679,11 @@ input[type="search"],
     font-size: var(--font-lg);
     cursor: pointer;
     opacity: 0;
+    /* Out of the tab order while it cannot be seen. Visibility flips after
+       the fade out and before the fade in. */
+    visibility: hidden;
     transform: translateY(8px);
-    transition: opacity 200ms ease, transform 200ms ease, background 150ms ease, color 150ms ease;
+    transition: opacity 200ms ease, transform 200ms ease, background 150ms ease, color 150ms ease, visibility 0s linear 200ms;
     z-index: 100;
     display: flex;
     align-items: center;
@@ -4690,8 +4693,10 @@ input[type="search"],
 
 .back-to-top.visible {
     opacity: 1;
+    visibility: visible;
     transform: translateY(0);
     pointer-events: auto;
+    transition-delay: 0s;
 }
 
 .back-to-top:hover {
