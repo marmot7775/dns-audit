@@ -19,6 +19,10 @@ DOMAIN = "broad.test"
 DMARC = "v=DMARC1; p=reject; rua=mailto:d@broad.test"
 
 
+# The card body shows each engine issue by its plain_english line.
+CARD_LINE = "This IPv6 range is very broad"
+
+
 def _spf_card(audit, spf):
     result = audit(_zone(DMARC, spf, domain=DOMAIN), DOMAIN, dkim_selector="s1")
     return next(c for c in result["checks"] if c["name"] == "SPF"), result
@@ -39,11 +43,11 @@ def test_the_threshold():
 def test_site_sized_ipv6_ranges_are_not_called_broad(audit):
     card, result = _spf_card(
         audit, "v=spf1 mx ip6:2001:db8::/47 ip6:2001:db8:2::/48 -all")
-    assert "Overly broad SPF range" not in repr(card), card
+    assert CARD_LINE not in repr(card), card
     assert "Broad IPv6 range" not in repr(result)
 
 
 def test_a_provider_sized_range_is_called_broad_in_both_places(audit):
     card, result = _spf_card(audit, "v=spf1 mx ip6:2001:db8::/32 -all")
-    assert "Overly broad SPF range: ip6:2001:db8::/32" in repr(card), card
+    assert CARD_LINE in repr(card), card
     assert "Broad IPv6 range: 2001:db8::/32" in repr(result)
