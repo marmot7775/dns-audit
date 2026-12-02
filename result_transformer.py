@@ -539,7 +539,18 @@ def build_sender_requirements(checks: List[Dict]) -> Optional[Dict]:
     dkim = cm["DKIM"]
     # A DKIM lookup that did not complete goes to _graded, which says so; only
     # a key not found under the common names gets the enter-your-selector note.
-    if dkim.get("unavailable_kind") == "not_enumerable" or (
+    if dkim.get("no_live_key"):
+        # The selector the user named is revoked. The card is amber and
+        # "configured" (a record is published), which _graded reads as met.
+        dkim_st, dkim_note = ("unknown", "The selector you named is retired. Enter the "
+                              "selector your mail is signed with to check it.")
+    elif dkim.get("discovery"):
+        # The search did not run to the end (out of time, lookups unanswered
+        # or failed, or a wildcard), so "no key found under common names"
+        # would report a search that did not happen.
+        dkim_st, dkim_note = ("unknown", "The selector search could not be completed. "
+                              "Enter your selector to check it.")
+    elif dkim.get("unavailable_kind") == "not_enumerable" or (
             not dkim.get("configured")
             and dkim.get("status") not in ("fail", "unavailable")):
         dkim_st, dkim_note = ("unknown", "No key found under common names. Enter your "
@@ -2573,7 +2584,8 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
             items.append({"priority": "high" if card["status"] == "fail" else "low",
                           "_kind": "card_fix",
                           "protocol": name, "action": fix, "impact": "",
-                          "plain_head": _fallback_head(name, card["status"]),
+                          "plain_head": (card.get("plan_head")
+                                         or _fallback_head(name, card["status"])),
                           "who": _ROW_WHO.get(name, WHO_DNS_HOST)})
             continue
         # No fix text. "Review the X findings" with nothing under "Why it
@@ -7410,6 +7422,11 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
                     f"different name, re-run this audit with that name."
                 ),
                 "fix_records": None,
+                # The one key this audit read is revoked: the checklist and
+                # the summary must not count the card as working DKIM, and the
+                # plan row says what the card says.
+                "no_live_key": True,
+                "plan_head": "The selector you named is retired and signs nothing.",
                 "dkim_deep": _build_dkim_key_analysis(raw),
                 "deliverability": None,
             }
