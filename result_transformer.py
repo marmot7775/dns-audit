@@ -8127,7 +8127,9 @@ def transform_mx(raw: Dict) -> Dict:
     status = _map_status(raw.get("status", "error"))
     records = raw.get("records", [])
     providers = raw.get("providers", [])
-    count = raw.get("record_count", 0)
+    # Distinct hosts, not records: one host at two preferences is one host.
+    count = raw.get("host_count", raw.get("record_count", 0))
+    _redundant = raw.get("redundant", count >= 2)
 
     # Null MX (RFC 7505): "0 ." means domain explicitly does not accept email.
     # mx_check strips the trailing dot off the hostname, so the record string
@@ -8234,8 +8236,10 @@ def transform_mx(raw: Dict) -> Dict:
     _is_major_provider = bool(providers)
 
     # Explanation
-    if count >= 2:
+    if count >= 2 and _redundant:
         explanation = f"MX records are configured with <strong>{count} hosts</strong> for redundancy."
+    elif count >= 2:
+        explanation = f"MX records name <strong>{count} hosts</strong>."
     elif _is_major_provider:
         explanation = (
             f"One MX record is configured, hosted by <strong>{_e(providers[0])}</strong>. "
@@ -8244,6 +8248,9 @@ def transform_mx(raw: Dict) -> Dict:
         )
     else:
         explanation = "Only one MX record is configured."
+        if raw.get("record_count", 0) > 1:
+            explanation = (f"Only one MX host is configured. It is listed in "
+                           f"{raw['record_count']} MX records, which adds no redundancy.")
     if providers:
         explanation += f" Provider: {_e(', '.join(providers))}."
 
@@ -8273,12 +8280,28 @@ def transform_mx(raw: Dict) -> Dict:
         resolved = mx_detail.get("resolved", False)
 
         provider_note = f" [{provider}]" if provider else ""
-        if resolved:
+        if mx_detail.get("ip_literal"):
+            # Not a host that fails to resolve. mx_check's own issue, added
+            # below, says what is wrong with it.
+            details.append({"type": "error", "text": f"Priority {priority}: {hostname} is an IP address, not a hostname"})
+        elif resolved and mx_detail.get("reachable") is False:
+            details.append({"type": "error", "text": (
+                f"Priority {priority}: {hostname} resolves only to "
+                f"{', '.join(mx_detail.get('unreachable_ips') or [])}, which senders cannot reach")})
+        elif resolved and (mx_detail.get("cname") or mx_detail.get("unreachable_ips")):
+            # Works, with a warning mx_check raised and the loop below prints.
+            details.append({"type": "warning", "text": f"Priority {priority}: {hostname}{provider_note} (resolves, see below)"})
+        elif resolved:
             details.append({"type": "good", "text": f"Priority {priority}: {hostname}{provider_note} (resolves)"})
+        elif resolved is None and "resolved" in mx_detail:
+            # The address lookup did not complete: not checked, not dangling.
+            details.append({"type": "info", "text": f"Priority {priority}: {hostname}{provider_note} (address lookup did not complete)"})
         else:
             details.append({"type": "error", "text": f"Priority {priority}: {hostname} does not resolve (dangling MX)"})
 
     if _null_misconfigured:
+        pass
+    elif count >= 2 and not _redundant:
         pass
     elif count >= 2:
         details.append({"type": "good", "text": "Multiple MX hosts provide failover redundancy"})
@@ -8292,6 +8315,8 @@ def transform_mx(raw: Dict) -> Dict:
     # Add any issues not already covered
     for issue in raw.get("issues", []):
         text = issue.get("plain_english") or issue.get("issue", "")
+        if (issue.get("issue") or "").startswith("Could not resolve MX host"):
+            continue  # said on the host's own row above
         if "dangling" not in text.lower() and "single" not in text.lower():
             details.append(_issue_to_detail(issue))
 
