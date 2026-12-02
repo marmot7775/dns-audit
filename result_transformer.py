@@ -2624,7 +2624,14 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
                     f"organizational domain; mail that fails authentication from "
                     f"any subdomain is {_sp_val}d rather than {_p_val}ed."
                 )
-            items.append({"priority": "high", "protocol": "DMARC",
+            # A subdomain that inherits sp=quarantine from a p=reject parent
+            # is at quarantine, which passes: the same policy published at an
+            # apex gets a low "progress to reject" row, so this row is low
+            # there too. It was high under a green card ("1 IMPORTANT" above
+            # a tally of no cards to fix). At the record's own domain the
+            # card warns (sp weaker than p) and the row stays high.
+            items.append({"priority": "low" if dmarc.get("status") == "pass" else "high",
+                          "protocol": "DMARC",
                           "action": f"Raise the subdomain policy to sp={_p_val}",
                           "plain_head": "Your subdomains get a weaker policy than your main domain.",
                           "who": WHO_DNS_HOST,
