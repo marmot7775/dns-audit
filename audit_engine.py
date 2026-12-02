@@ -849,6 +849,61 @@ def _enrich_dmarc_inheritance(
         _recover_inherited_policy(raw_dmarc)
 
 
+def _bimi_dmarc_blockers(domain: str, raw_dmarc: Dict[str, Any],
+                         tree_walk_result: Optional[Dict], org_domain: str) -> List[Tuple[str, str, str]]:
+    """DMARC tags that rule BIMI out, as (record owner, tag, value).
+
+    BIMI draft section 7.1 steps 7 to 9 read the record of the author domain
+    and the record of its organizational domain: p=none or sp=none on either
+    one stops BIMI, and so does a pct below 100. The BIMI check is already
+    told the policy that applies to this name and this name's own pct, and
+    reports those itself, so they are left out here.
+    """
+    name = (domain or "").lower().rstrip(".")
+    org = (org_domain or "").lower().rstrip(".")
+    # (owner, record, the tag whose value is the policy already reported)
+    records: List[Tuple[str, str, Optional[str]]] = []
+    own = raw_dmarc.get("record")
+    if own:
+        records.append((name, own, "p"))
+    elif raw_dmarc.get("inherited_record") and raw_dmarc.get("inherited_from"):
+        records.append((str(raw_dmarc["inherited_from"]).lower().rstrip("."),
+                        raw_dmarc["inherited_record"], raw_dmarc.get("applied_tag") or "p"))
+    if org and org not in [r[0] for r in records]:
+        org_record = None
+        for step in (tree_walk_result or {}).get("steps") or []:
+            if (step.get("domain") or "").lower().rstrip(".") == org and step.get("record"):
+                org_record = step["record"]
+                break
+        else:
+            found = [r for r in _lookup_txt(f"_dmarc.{org}") if is_dmarc_version_tag(r)]
+            if len(found) == 1:
+                org_record = found[0]
+        if org_record:
+            records.append((org, org_record, None))
+
+    blockers: List[Tuple[str, str, str]] = []
+    for owner, record, reported in records:
+        tags = {}
+        for part in str(record).split(";"):
+            key, sep, value = part.partition("=")
+            if sep:
+                tags.setdefault(key.strip().lower(), value.strip().lower())
+        p, sp = tags.get("p"), tags.get("sp")
+        if p == "none" and reported != "p":
+            blockers.append((owner, "p", "none"))
+        if sp == "none" and reported != "sp":
+            blockers.append((owner, "sp", "none"))
+        if p in ("quarantine", "reject") and not (owner == name and own):
+            try:
+                pct = int(tags["pct"])
+            except (KeyError, ValueError):
+                pct = 100
+            if pct < 100:
+                blockers.append((owner, "pct", str(pct)))
+    return blockers
+
+
 # ============================================================
 # Individual Raw Checks (DMARC and SPF written fresh here)
 # ============================================================
@@ -6252,6 +6307,12 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
     _bimi_dmarc_found = bool(_bimi_dmarc.get("record")) or bool(_bimi_dmarc.get("inherited_policy"))
     _bimi_dmarc_policy = (_bimi_dmarc.get("policy") or _bimi_dmarc.get("inherited_policy") or "").lower() or None
     _bimi_dmarc_enforcing = _bimi_dmarc_policy in ("quarantine", "reject")
+    _bimi_org = _report_org_domain(domain, tree_walk_result)
+    try:
+        _bimi_blockers = _bimi_dmarc_blockers(domain, _bimi_dmarc, tree_walk_result, _bimi_org)
+    except Exception:
+        log.warning("BIMI DMARC prerequisite read failed", exc_info=True)
+        _bimi_blockers = []
 
     # Positive non-mail declarations, per direction (see _receives_no_mail).
     # Absent MX alone never waives DKIM / MTA-STS / TLS-RPT / BIMI:
@@ -6340,7 +6401,9 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             lambda: check_bimi(domain, dmarc_enforcing_override=_bimi_enforcing,
                                 dmarc_found_override=_bimi_found,
                                 dmarc_pct_override=_bimi_pct,
-                                dmarc_policy_override=_bimi_policy),
+                                dmarc_policy_override=_bimi_policy,
+                                org_domain=_bimi_org,
+                                dmarc_blockers_override=_bimi_blockers),
             lambda raw: transform_bimi(raw, domain, has_mx=has_mx, non_mail=sends_no_mail),
             "BIMI"))
 

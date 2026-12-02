@@ -1111,7 +1111,15 @@ def _parse_dmarc_tag(record: str, tag: str) -> Optional[str]:
 def check_bimi(domain: str, dmarc_enforcing_override: Optional[bool] = None,
                 dmarc_found_override: Optional[bool] = None,
                 dmarc_pct_override: Optional[int] = None,
-                dmarc_policy_override: Optional[str] = None) -> Dict[str, Any]:
+                dmarc_policy_override: Optional[str] = None,
+                org_domain: Optional[str] = None,
+                dmarc_blockers_override: Optional[List[Tuple[str, str, str]]] = None,
+                ) -> Dict[str, Any]:
+    """org_domain: the organizational domain, queried for a record when the
+    domain itself publishes none (BIMI draft section 7.2 step 6).
+    dmarc_blockers_override: (record owner, tag, value) for each DMARC tag on
+    the author or organizational domain record that rules BIMI out under
+    section 7.1 steps 7 to 9 and that the other overrides do not carry."""
     result: Dict[str, Any] = {
         "check": "BIMI", "domain": domain,
         "record": None, "records_found": 0, "tags": {},
@@ -1143,6 +1151,26 @@ def check_bimi(domain: str, dmarc_enforcing_override: Optional[bool] = None,
     # not assessed at all. The literal carries no %s prefix, so unlike DMARC,
     # MTA-STS and TLS-RPT the value stays case insensitive per RFC 7405 S2.
     bimi_records = [r for r in all_txt if is_bimi_version_tag(r)]
+
+    # BIMI draft section 7.2 step 6: with no record at the author domain the
+    # client queries the same selector at the organizational domain.
+    _org = (org_domain or "").lower().rstrip(".")
+    if not bimi_records and _org and _org != domain.lower().rstrip("."):
+        org_name = f"default._bimi.{_org}"
+        try:
+            org_txt = _lookup_txt(org_name, raise_on_failure=True)
+        except LookupFailed:
+            result["status"] = "unavailable"
+            result["unavailable_reason"] = "dns_lookup_failed"
+            result["lookup_target"] = org_name
+            return result
+        bimi_records = [r for r in org_txt if is_bimi_version_tag(r)]
+        if bimi_records:
+            result["inherited_from"] = _org
+            result["issues"].append(_make_issue(
+                "info", f"BIMI record inherited from {_org}",
+                f"No BIMI record at default._bimi.{domain}, so receivers use the one at "
+                f"{org_name}, the organizational domain.", "", ""))
 
     if not bimi_records:
         result["status"] = "info"
@@ -1211,7 +1239,14 @@ def check_bimi(domain: str, dmarc_enforcing_override: Optional[bool] = None,
                         dmarc_pct = 100
                 break
 
-    if not dmarc_found:
+    # BIMI draft sections 4.3.1 and 7.5: a record with an empty l= and a= is
+    # an explicit refusal to take part. It asks for no logo, so no DMARC
+    # policy is a prerequisite for it.
+    result["declined"] = not result["logo_url"] and not result["vmc_url"]
+
+    if result["declined"]:
+        pass
+    elif not dmarc_found:
         result["issues"].append(_make_issue(
             "error", "BIMI requires DMARC, but no DMARC record found",
             "Email clients require DMARC enforcement before displaying BIMI logos.",
@@ -1237,6 +1272,32 @@ def check_bimi(domain: str, dmarc_enforcing_override: Optional[bool] = None,
             "Most mailbox providers won't display your logo while pct is below 100.",
             "Remove the pct tag or set pct=100.",
         ))
+
+    # BIMI draft section 7.1 steps 7 to 9 read two records, the author
+    # domain's and the organizational domain's: p=none or sp=none on either,
+    # or a pct below 100, and no receiver may show the logo.
+    if dmarc_found and not result["declined"]:
+        for owner, tag, value in dmarc_blockers_override or []:
+            shown = f"{tag}={value}"
+            if tag == "pct":
+                why = ("BIMI requires the policy applied to all mail: pct absent or pct=100 "
+                       "(BIMI draft section 7.1).")
+                fix = f"Remove the pct tag from the DMARC record at _dmarc.{owner}, or set pct=100."
+            elif tag == "sp":
+                why = ("A subdomain policy of none on the domain's own DMARC record or its "
+                       "organizational domain's rules BIMI out (BIMI draft section 7.1).")
+                fix = (f"Set sp=quarantine or sp=reject in the DMARC record at _dmarc.{owner}, "
+                       "or remove the sp tag so subdomains follow p.")
+            else:
+                why = ("BIMI requires p=quarantine or p=reject on both the domain's own DMARC "
+                       "record and its organizational domain's (BIMI draft section 7.1).")
+                fix = f"Move the DMARC record at _dmarc.{owner} to p=quarantine or p=reject."
+            result["issues"].append(_make_issue(
+                "warning", f"DMARC {shown} at {owner} disqualifies BIMI",
+                f"The DMARC record at _dmarc.{owner} has {shown}. {why}",
+                "Mailbox providers that follow the BIMI draft will not display the logo.",
+                fix,
+            ))
 
     # Logo accessibility and SVG validation
     result["svg_validated"] = None
