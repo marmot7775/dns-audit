@@ -52,11 +52,16 @@ MX_PROVIDERS = [
     (r"\.protonmail\.ch$", "ProtonMail"),
     (r"\.proton\.me$", "Proton Mail"),
     (r"\.emailsrvr\.com$", "Rackspace"),
-    (r"\.amazonaws\.com$", "Amazon SES"),
+    # Only the SES inbound endpoints. Any other amazonaws.com name (an EC2
+    # instance's public DNS name, say) is a server the customer runs.
+    (r"(^|\.)inbound-smtp\.[a-z0-9-]+\.amazonaws\.com$", "Amazon SES"),
     (r"\.awsapps\.com$", "Amazon WorkMail"),
-    (r"\.secureserver\.net$", "GoDaddy"),
+    # Not ip-*.ip.secureserver.net, the names of GoDaddy's rented servers.
+    (r"(?<!\.ip)\.secureserver\.net$", "GoDaddy"),
     (r"\.privateemail\.com$", "Namecheap"),
-    (r"\.hostinger\.", "Hostinger"),
+    # hostinger.com and its country domains (hostinger.in, hostinger.co.uk),
+    # anchored at the end so ".hostinger." inside another name does not match.
+    (r"\.hostinger\.(com|[a-z]{2}|com?\.[a-z]{2})$", "Hostinger"),
     (r"\.icloud\.com$", "Apple iCloud"),
     (r"\.migadu\.com$", "Migadu"),
     (r"\.mtasv\.net$", "Postmark"),
@@ -65,7 +70,6 @@ MX_PROVIDERS = [
     (r"\.spamexperts\.com$", "SpamExperts"),
     (r"\.antispamcloud\.com$", "SpamExperts"),
     (r"\.mx\.cloudflare\.net$", "Cloudflare Email Routing"),
-    (r"\.cloudflare\.net$", "Cloudflare"),
 ]
 
 COMPILED_PROVIDERS = [(re.compile(pat, re.IGNORECASE), name) for pat, name in MX_PROVIDERS]
