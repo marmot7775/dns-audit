@@ -2537,7 +2537,12 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
         # rows carry no impact: the action shows on its own.
         fix = _roadmap_fix_text(card)
         if fix:
-            items.append({"priority": "high" if card["status"] == "fail" else "low",
+            # An enforce MTA-STS policy that misses an MX host refuses mail
+            # to that host now: not a "could be stronger" row.
+            _sts_gap = (name == "MTA-STS" and card.get("policy_mode") == "enforce"
+                        and card.get("mx_uncovered"))
+            items.append({"priority": ("high" if card["status"] == "fail"
+                                       else "medium" if _sts_gap else "low"),
                           "_kind": "card_fix",
                           "protocol": name, "action": fix, "impact": "",
                           "plain_head": _fallback_head(name, card["status"]),
@@ -8529,8 +8534,36 @@ def transform_mta_sts(raw: Dict, domain: str, has_mx: bool = True, non_mail: boo
             "which disables enforcement. The record has no protective effect in this state."
         )
 
+    # A failing card does not keep the "Enforced" verdict. Two cases (RFC
+    # 8461): an enforce policy that matches none of the MX hosts is in force
+    # and refuses the domain's own mail (section 5); any other error makes
+    # the TXT record or the policy file invalid, so a sender that validates
+    # it applies no policy (sections 3.1 to 3.3).
+    _errors = [i for i in raw.get("issues", []) if i.get("severity") == "error"]
+    _no_mx_covered = (policy_mode == "enforce" and bool(raw.get("policy_mx_uncovered"))
+                      and raw.get("policy_mx_covered") == 0)
+    if policy_mode == "enforce" and _errors and _no_mx_covered and len(_errors) == 1:
+        verdict = "Enforced, but the policy names none of this domain's MX hosts"
+        explanation = (
+            "MTA-STS is in <strong>enforce</strong> mode (<a href=\"https://datatracker.ietf.org/doc/html/rfc8461\" target=\"_blank\" rel=\"noopener\">RFC 8461</a>), "
+            "and no <strong>mx</strong> line in the policy file matches an MX host this "
+            "domain publishes. A sender that honors the policy must not deliver to a host "
+            "the policy does not name, so mail from those senders is not delivered."
+        )
+    elif _errors and policy_mode in ("enforce", "testing"):
+        verdict = "Not in force: the record or the policy file is invalid"
+        explanation = (
+            f"The policy file says <strong>{_e(policy_mode)}</strong> mode "
+            "(<a href=\"https://datatracker.ietf.org/doc/html/rfc8461\" target=\"_blank\" rel=\"noopener\">RFC 8461</a>), "
+            "but the problem below makes the TXT record or the policy file invalid. A "
+            "sender that validates them applies no MTA-STS policy for this domain, "
+            "unless it still holds an earlier valid copy that has not expired."
+        )
+
     details = [_issue_to_detail(i) for i in raw.get("issues", [])]
-    fix = _first_fix(raw.get("issues", []))
+    # The first error is the fix: a warning listed ahead of it (a TXT tag
+    # finding, say) is not what the card fails on.
+    fix = _first_fix(_errors) or _first_fix(raw.get("issues", []))
     if not fix and policy_mode == "testing":
         fix = "Move to mode=enforce once TLS-RPT reports confirm reliable TLS delivery."
 
@@ -8572,6 +8605,9 @@ def transform_mta_sts(raw: Dict, domain: str, has_mx: bool = True, non_mail: boo
             if i.get("fix") and not i["fix"].startswith("Move to mode=enforce")],
         "policy_mx": raw.get("policy_mx") or [],
         "policy_max_age": raw.get("policy_max_age"),
+        # MX hosts no mx line matches. In enforce mode mail to them is
+        # refused today, so the plan ranks the row above the optional ones.
+        "mx_uncovered": raw.get("policy_mx_uncovered") or [],
     }
 
 

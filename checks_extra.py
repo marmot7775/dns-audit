@@ -540,7 +540,28 @@ def _validate_mta_sts_policy(policy_text: str, domain: str) -> Tuple[Dict[str, A
                      if not any(_covers(p, h) for p in patterns)]
         unused = [p for p in patterns
                   if not any(_covers(p, h) for h in actual_mx_hosts)]
-        if uncovered:
+        policy["mx_uncovered"] = uncovered
+        policy["mx_covered"] = len(actual_mx_hosts) - len(uncovered)
+        if uncovered and len(uncovered) == len(actual_mx_hosts) and policy["mode"] == "enforce":
+            # RFC 8461 section 5: in enforce mode a sender "MUST NOT deliver
+            # the message to hosts that fail MX matching". With no MX host
+            # matched there is no host left to deliver to.
+            hosts_str = ", ".join(uncovered)
+            n = len(uncovered)
+            issues.append(_make_issue(
+                "error",
+                "The MTA-STS policy is in enforce mode and matches none of this "
+                "domain's MX hosts",
+                f"No mx line in the policy matches {hosts_str}, and the policy is in "
+                "enforce mode. Senders that honor MTA-STS, Gmail and Microsoft among "
+                f"them, will not deliver to {'any of those hosts' if n > 1 else 'that host'}, "
+                "so their mail to this domain is not delivered (RFC 8461 section 5).",
+                "Inbound mail from senders that honor MTA-STS is refused.",
+                f"Add an mx line for {hosts_str} to the policy file, or a wildcard line "
+                f"that covers {'them' if n > 1 else 'it'}, and change the id in the "
+                f"_mta-sts.{domain} TXT record so senders fetch the new policy.",
+            ))
+        elif uncovered:
             hosts_str = ", ".join(uncovered)
             n = len(uncovered)
             issues.append(_make_issue(
@@ -734,6 +755,8 @@ def check_mta_sts(domain: str) -> Dict[str, Any]:
                     result["policy_mode"] = policy_data.get("mode")
                     result["policy_mx"] = policy_data.get("mx_patterns", [])
                     result["policy_max_age"] = policy_data.get("max_age")
+                    result["policy_mx_uncovered"] = policy_data.get("mx_uncovered") or []
+                    result["policy_mx_covered"] = policy_data.get("mx_covered")
                     result["issues"].extend(policy_issues)
             elif resp.status_code == 404:
                 result["issues"].append(_make_issue(
