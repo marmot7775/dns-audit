@@ -3178,7 +3178,7 @@ function renderDmarcTagBreakdown(bd) {
                 body += '<div class="wd-scale">';
                 sec.verdict_scale.forEach(v => {
                     const active = v.status === sec.current_verdict ? ' wd-scale-active' : '';
-                    body += `<span class="wd-scale-item wd-scale-${safeClass(v.color)}${active}">${escapeHtml(v.label)}</span>`;
+                    body += `<span class="wd-scale-item wd-scale-${safeClass(v.color)}${active}"${active ? ' aria-current="true"' : ''}>${escapeHtml(v.label)}</span>`;
                 });
                 body += '</div>';
             }

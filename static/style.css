@@ -723,6 +723,12 @@ main {
     transform: none;
 }
 
+/* While an audit runs the label is the status the reader watches, so it
+   stays at full strength: dimmed, white on the blue fell to 3.4:1. */
+.audit-btn.is-loading:disabled {
+    opacity: 1;
+}
+
 /* Spinner */
 .spinner {
     width: 18px;
@@ -1921,6 +1927,8 @@ main {
    with the text-on-amber token, which clears 4.5:1 in both themes. */
 .rb-verdict-monitoring .tag-warn,
 .rb-verdict-monitoring .tag-high,
+.rb-verdict-attention .tag-warn,
+.rb-verdict-attention .tag-high,
 .anomaly-warn .tag-warn,
 .anomaly-warn .tag-high { background: var(--warn); color: var(--warn-contrast); }
 
@@ -6203,23 +6211,27 @@ h3.services-sub,
     flex-wrap: wrap;
 }
 
+/* The steps this record is not on are plain neutral text with an outline.
+   They were the status colours at half opacity, which put every label
+   between 2:1 and 2.8:1. Only the current step carries its colour. */
 .wd-scale-item {
     font-size: var(--font-xs);
     font-weight: 500;
     padding: 0.2rem 0.5rem;
     border-radius: var(--radius-lg);
-    opacity: 0.5;
+    border: 1px solid var(--border);
+    color: var(--text-tertiary);
 }
 
 .wd-scale-active {
-    opacity: 1;
-    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.1);
+    font-weight: 600;
+    border-color: currentColor;
 }
 
-.wd-scale-red { background: var(--fail-bg); color: var(--fail-text); }
-.wd-scale-amber { background: var(--warn-bg); color: var(--warn); }
-.wd-scale-blue { background: var(--primary-subtle); color: var(--primary-light); }
-.wd-scale-green { background: var(--pass-bg); color: var(--pass); }
+.wd-scale-active.wd-scale-red { background: var(--fail-bg); color: var(--fail-text); }
+.wd-scale-active.wd-scale-amber { background: var(--warn-bg); color: var(--warn); }
+.wd-scale-active.wd-scale-blue { background: var(--primary-subtle); color: var(--primary-light); }
+.wd-scale-active.wd-scale-green { background: var(--pass-bg); color: var(--pass); }
 
 @media (max-width: 640px) {
     .wd-body { padding: 0.75rem 0.85rem; }
