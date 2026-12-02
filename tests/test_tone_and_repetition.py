@@ -285,7 +285,8 @@ def test_placeholders_use_the_audited_domain(audit):
     blob = json.dumps(result)
 
     assert "yourdomain.com" not in blob
-    assert f"rua=mailto:dmarc-reports@{DOMAIN}" in blob
+    assert f"rua=mailto:REPLACE-WITH-YOUR-ADDRESS@{DOMAIN}" in blob
+    assert "dmarc-reports@" not in blob
 
 
 def test_pdf_labels_are_sentence_case_and_name_the_scope(audit):

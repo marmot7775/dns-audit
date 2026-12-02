@@ -191,14 +191,14 @@ def test_the_transient_serial_mismatch_still_sorts_last_in_its_tier():
 def test_the_rua_row_has_a_record_to_paste(shape_results):
     row = next(i for i in _items(shape_results["p=none, no rua"])
                if i["action"] == "Add aggregate reporting (rua=)")
-    assert row["record"] == f"v=DMARC1; p=none; rua=mailto:dmarc-reports@{DOMAIN}"
-    assert f"dmarc-reports@{DOMAIN}" in row["host_note"]
+    assert row["record"] == f"v=DMARC1; p=none; rua=mailto:REPLACE-WITH-YOUR-ADDRESS@{DOMAIN}"
+    assert "Replace REPLACE-WITH-YOUR-ADDRESS with" in row["host_note"]
 
 
 def test_the_rua_record_keeps_pct_below_100(audit):
     result = _run(audit, "v=DMARC1; p=quarantine; pct=50")
     row = next(i for i in _items(result) if i["action"] == "Add aggregate reporting (rua=)")
-    assert row["record"] == (f"v=DMARC1; p=quarantine; rua=mailto:dmarc-reports@{DOMAIN}; "
+    assert row["record"] == (f"v=DMARC1; p=quarantine; rua=mailto:REPLACE-WITH-YOUR-ADDRESS@{DOMAIN}; "
                              "pct=50")
     assert "keeps pct=50" in row["host_note"]
 
@@ -207,7 +207,7 @@ def test_the_rua_record_drops_the_tags_rfc_9989_retired(audit):
     result = _run(audit, "v=DMARC1; p=quarantine; ri=86400")
     row = next(i for i in _items(result) if i["action"] == "Add aggregate reporting (rua=)")
     assert "ri=" not in row["record"]
-    assert row["record"].endswith(f"rua=mailto:dmarc-reports@{DOMAIN}")
+    assert row["record"].endswith(f"rua=mailto:REPLACE-WITH-YOUR-ADDRESS@{DOMAIN}")
 
 
 def test_p_none_without_rua_gets_the_enforcement_row(shape_results):

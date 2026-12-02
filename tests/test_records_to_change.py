@@ -202,9 +202,13 @@ def test_the_placeholder_is_flagged_in_the_summary_counts():
 
 
 def test_a_merged_rua_edit_stays_flagged():
-    [e] = _entries(_plan(DMARC_CASES[1]), "DMARC")
-    assert e["placeholder"] is True
-    assert e["value"].count(plan_records.RUA_PLACEHOLDER) == 1
+    # The report address is its own step, and the enforcing step after it
+    # keeps the address (test_change_set_rua_before_enforcement).
+    entries = _entries(_plan(DMARC_CASES[1]), "DMARC")
+    assert len(entries) == 2
+    for e in entries:
+        assert e["placeholder"] is True
+        assert e["value"].count(plan_records.RUA_PLACEHOLDER) == 1
 
 
 def test_the_domains_existing_rua_is_kept_and_not_flagged():
@@ -237,8 +241,10 @@ def test_a_replace_shows_the_current_value():
 
 
 def test_a_merged_dmarc_replace_shows_the_published_record():
-    [e] = _entries(_plan(DMARC_CASES[1]), "DMARC")
-    assert e["current"] == "v=DMARC1; p=reject; sp=none; pct=100"
+    entries = _entries(_plan(DMARC_CASES[1]), "DMARC")
+    assert len(entries) == 2
+    for e in entries:
+        assert e["current"] == "v=DMARC1; p=reject; sp=none; pct=100"
 
 
 def test_removing_a_dangling_record_is_a_delete_with_its_target():

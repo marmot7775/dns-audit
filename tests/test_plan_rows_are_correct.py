@@ -280,7 +280,7 @@ def test_the_no_record_case_still_starts_at_monitoring():
     builder = _build_record_builder({}, "", "", None, [], domain=DOMAIN)
 
     assert builder["mode"] == "first_record"
-    assert builder["recommended_record"] == f"v=DMARC1; p=none; rua=mailto:dmarc-reports@{DOMAIN}"
+    assert builder["recommended_record"] == f"v=DMARC1; p=none; rua=mailto:REPLACE-WITH-YOUR-ADDRESS@{DOMAIN}"
 
 
 # ---------------------------------------------------------------
