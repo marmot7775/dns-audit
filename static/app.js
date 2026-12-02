@@ -237,6 +237,15 @@ let auditInFlight = false;
 // Counts runAudit calls, so a result's delayed reveal can tell that a newer
 // audit has started since.
 let auditSeq = 0;
+// The domain the latest runAudit call asked for, so a failed audit can put
+// its own name in the address bar.
+let auditDomain = '';
+
+// Scrolls glide unless the reader asked for reduced motion; then they jump.
+// 'auto' defers to the stylesheet, which turns smooth scrolling off for them.
+function scrollBehavior() {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+}
 // Ids for the collapsible sections, so each toggle can name what it controls.
 let _cdSectionSeq = 0;
 let _piGuidanceSeq = 0;
@@ -400,7 +409,7 @@ document.addEventListener('DOMContentLoaded', () => {
     backToTop.setAttribute('aria-label', 'Back to top');
     document.body.appendChild(backToTop);
     backToTop.addEventListener('click', () => {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        window.scrollTo({ top: 0, behavior: scrollBehavior() });
     });
     window.addEventListener('scroll', () => {
         backToTop.classList.toggle('visible', window.scrollY > 500);
@@ -726,7 +735,7 @@ function showLoading() {
     topBar.style.opacity = '1';
 
     // Scroll so the loading bar is visible
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: scrollBehavior() });
 }
 
 function updateLoadingProgress(step, progressPct, detail) {
@@ -861,7 +870,7 @@ function renderResults(data, selector = '') {
             // PDF, Export and Share buttons the scroll was meant to show.
             const headerH = document.querySelector('.site-header')?.offsetHeight || 0;
             const y = resultsSection.getBoundingClientRect().top + window.pageYOffset - headerH - 12;
-            window.scrollTo({ top: y, behavior: 'smooth' });
+            window.scrollTo({ top: y, behavior: scrollBehavior() });
         }
 
         // Update URL for sharing
@@ -1468,7 +1477,7 @@ function renderSenderMap(data) {
             // On a phone the panel is below the whole list: take the reader
             // there when they tap, not when the map opens on its own.
             if (e.isTrusted && window.matchMedia('(max-width: 640px)').matches) {
-                detail.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                detail.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
             }
         });
     });
@@ -2910,7 +2919,7 @@ document.addEventListener('click', function(e) {
     if (!sub) return;
     const input = document.getElementById('domain-input');
     if (input) input.value = sub;
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: scrollBehavior() });
     // Small delay so scroll starts before audit triggers
     setTimeout(() => { runAudit(sub); }, 120);
 });
@@ -3953,7 +3962,7 @@ function openPlanTier(tier) {
     if (head && head.getAttribute('aria-expanded') !== 'true') head.click();
     const headerH = document.querySelector('.site-header')?.offsetHeight || 0;
     const y = row.getBoundingClientRect().top + window.pageYOffset - headerH - 12;
-    window.scrollTo({ top: y, behavior: 'smooth' });
+    window.scrollTo({ top: y, behavior: scrollBehavior() });
 }
 
 function _priorityRow(item, cards, resilience, optional, dnsHost, open) {
@@ -4974,7 +4983,7 @@ function openCard(id) {
         }
         syncToggleAllLabel();
     }
-    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    target.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
 }
 
 // The technical layer: every check card, the status tiles and Draft
@@ -5589,7 +5598,7 @@ function _renderContactNote(failCount, warnCount, unavailableCount, sendsMail) {
 // ============================================================
 
 function _resetAndFocusInput() {
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: scrollBehavior() });
     setTimeout(() => {
         domainInput.value = '';
         domainInput.focus();

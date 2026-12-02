@@ -7117,6 +7117,12 @@ h3.services-sub,
    GLOBAL REDUCED MOTION
    ========================================================================== */
 @media (prefers-reduced-motion: reduce) {
+    /* Scrolling is motion too: a results page is tens of thousands of pixels
+       tall, and a glide across it is what this setting asks to stop. */
+    html {
+        scroll-behavior: auto;
+    }
+
     *,
 *::before,
 *::after {
