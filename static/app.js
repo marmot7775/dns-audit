@@ -542,6 +542,7 @@ async function runAudit(domain) {
     const signal = controller.signal;
     auditInFlight = true;
     auditSeq += 1;
+    auditDomain = domain;
 
     // Idle watchdog. A stalled TCP connection (Cloudflare drops it, the laptop
     // sleeps, the phone moves from Wi-Fi to LTE) leaves reader.read() hanging:
@@ -770,6 +771,19 @@ function hideResults() {
 
 function showError(message, kind = '') {
     document.title = DEFAULT_TITLE;
+    // The address bar follows what is on screen. Left on the last good
+    // result, a reload or a copied link showed another domain's audit; now a
+    // reload asks for the failed domain again.
+    if (auditDomain) {
+        const url = new URL(window.location);
+        url.searchParams.set('d', auditDomain);
+        url.searchParams.set('scope', currentScope);
+        const sel = document.getElementById('selector-input')?.value?.trim() || '';
+        if (sel) url.searchParams.set('sel', sel);
+        else url.searchParams.delete('sel');
+        url.hash = '';
+        window.history.replaceState({}, '', url);
+    }
     // Clear the top progress bar. Left at its partial width it reads as
     // "still loading" next to the error card.
     const topBar = document.querySelector('.top-progress-bar');
