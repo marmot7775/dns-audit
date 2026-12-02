@@ -61,7 +61,7 @@ CT_CERTS = [{
     "common_name": "wellrun.test",
     "name_value": "wellrun.test\nwww.wellrun.test",
     "not_before": "2026-07-01T00:00:00",
-    "not_after": "2026-12-01T00:00:00",
+    "not_after": "2099-12-01T00:00:00",
     "id": 1,
 }]
 
