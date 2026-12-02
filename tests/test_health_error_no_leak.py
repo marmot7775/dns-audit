@@ -33,6 +33,10 @@ def test_health_failure_does_not_leak_resolver_detail(monkeypatch):
     assert response.status_code == 500
     body = response.json()
     assert isinstance(body.pop("threads"), int)
+    # Live audit log fields: the age depends on when a line was last written.
+    age = body.pop("audit_log_age_s")
+    assert age is None or isinstance(age, int)
+    assert isinstance(body.pop("audit_log_write_errors"), int)
     # The negative probe reports the exception class name, never its message.
     assert body == {
         "status": "error",
