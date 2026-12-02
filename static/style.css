@@ -1571,7 +1571,8 @@ main {
 }
 
 /* A link in the sentence, with a target tall enough to press. */
-.rtc-rerun {
+.rtc-rerun,
+.ct-late-open {
     font: inherit;
     cursor: pointer;
     display: inline-block;

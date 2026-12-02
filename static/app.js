@@ -1601,17 +1601,39 @@ async function retryCt(data, automatic) {
         const i = data.checks.findIndex(c => c.name === CT_NAME);
         if (i !== -1) data.checks[i] = card;
         const old = _ctCardEl();
+        // The swap must not close a card the reader has open, or drop the
+        // keyboard focus that was inside it to the top of the page.
+        const wasOpen = old.classList.contains('expanded');
+        const hadFocus = old.contains(document.activeElement);
         const fresh = createResultCard(card, [...document.querySelectorAll('.result-card')].indexOf(old));
         old.replaceWith(fresh);
+        if (wasOpen) setCardExpanded(fresh, true);
+        if (hadFocus) fresh.querySelector('.result-header').focus({ preventScroll: true });
         refreshStatusCounts(data);
-        // The summary and plan were built before this answer came in.
-        if (card.status === 'warn' || card.status === 'fail') _ctRetryNote(_ctCardEl(), '<p class="ct-retry-text">Checked just now. The summary and plan above were written before this answer. Run the audit again to bring it in.</p>');
+        _ctLateNote(card);
         showToast('Certificate Transparency checked');
         return;
     }
     _ctRetryNote(_ctCardEl(),
         '<p class="ct-retry-text">The certificate logs still did not answer. This says nothing about '
         + 'your certificates.</p><button type="button" class="ct-retry-btn">Try again</button>');
+}
+
+// The headline and the plan were written by the server before the logs
+// answered, and the page cannot rebuild them. When the retried card brings
+// something to act on, the headline box says that neither includes it.
+function _ctLateNote(card) {
+    const slot = document.querySelector('#executive-summary .es-first');
+    if (!slot || !['warn', 'fail'].includes(card.status)) return;
+    let note = slot.querySelector('.ct-late-note');
+    if (!note) {
+        note = document.createElement('p');
+        note.className = 'es-first-note ct-late-note';
+        note.setAttribute('role', 'status');
+        slot.appendChild(note);
+    }
+    note.innerHTML = `The certificate logs answered after this summary and the plan were written, so neither includes the result: ${escapeHtml(card.verdict || card.pill_label || '')}. <button type="button" class="ct-late-open" data-ct-open>Open the Certificate Transparency card</button>`;
+    note.querySelector('[data-ct-open]').addEventListener('click', () => openCard('check-certificate-transparency'));
 }
 
 // The counters, the tab title and each area's status line, from the checks
