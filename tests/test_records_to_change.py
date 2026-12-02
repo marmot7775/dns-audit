@@ -222,6 +222,33 @@ def test_the_domains_existing_rua_is_kept_and_not_flagged():
         assert plan_records.RUA_PLACEHOLDER not in (e["value"] or "")
 
 
+def test_a_published_dmarc_reports_address_is_kept():
+    # wordpress.org publishes rua=mailto:dmarc-reports@automattic.com. That
+    # address is real, so the np edit keeps it and nothing asks to fill it in.
+    rua = "mailto:dmarc-reports@reports.example.net"
+    rm = _plan({"name": "DMARC", "status": "pass", "record": f"v=DMARC1; p=reject; rua={rua};",
+                "tag_breakdown": {"config_warnings": [], "health": {"status": "compatible", "reasons": []}}})
+    entries = _entries(rm, "DMARC")
+    assert entries
+    for e in entries:
+        assert rua in e["value"]
+        assert not e["placeholder"]
+        assert plan_records.RUA_PLACEHOLDER not in e["value"]
+    assert rm["change_set"]["placeholders"] == 0
+
+
+def test_a_placeholder_row_carries_no_second_replace_sentence():
+    # The page adds its own line about the placeholder; the row's note
+    # would say the same thing again.
+    rm = _plan({"name": "DMARC", "status": "fail", "pill_label": "Missing", "record": None,
+                "record_builder": {"recommended_record":
+                                   f"v=DMARC1; p=none; rua={plan_records.rua_placeholder(D)}",
+                                   "deploy": {"host": f"_dmarc.{D}"}}})
+    for e in _entries(rm, "DMARC"):
+        assert e["placeholder"] is True
+        assert not any(plan_records.RUA_PLACEHOLDER in n for n in e["notes"])
+
+
 def test_no_record_invents_an_address():
     cards = [DMARC_CASES[0], DMARC_CASES[1],
              {"name": "TLS-RPT", "status": "absent", "pill_label": "Optional, not set up"}]

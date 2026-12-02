@@ -1788,6 +1788,16 @@ def _finish_plan_records(items: List[Dict], check_map: Dict[str, Dict], domain: 
     block never offers an address nobody confirmed; an address the domain
     already publishes in its rua is kept."""
     published = _published_values(check_map, domain)
+    # Addresses the domain publishes now, in its DMARC or TLS-RPT record, are
+    # real ones and stay as they are.
+    _own = {a.lower() for v in published.values() for a in
+            re.findall(r"mailto:[^;\s,]+", v or "", re.I)}
+
+    def _swap(text):
+        return _INVENTED_RUA.sub(
+            lambda m: m.group(0) if m.group(0).lower() in _own
+            else plan_records.rua_placeholder(m.group(1)), text)
+
     dmarc_multi = check_map.get("DMARC", {}).get("multiple_records") or []
     spf_multi = check_map.get("SPF", {}).get("multiple_records") or []
     for item in items:
@@ -1804,16 +1814,18 @@ def _finish_plan_records(items: List[Dict], check_map: Dict[str, Dict], domain: 
             # cleaned too.
             _set = (rec.get("edit") or {}).get("set") or {}
             for k, v in list(_set.items()):
-                if _INVENTED_RUA.search(v or ""):
-                    _set[k] = _INVENTED_RUA.sub(lambda m: plan_records.rua_placeholder(m.group(1)), v)
+                if v:
+                    _set[k] = _swap(v)
             val = rec.get("value")
-            if val and _INVENTED_RUA.search(val):
-                rec["value"] = _INVENTED_RUA.sub(
-                    lambda m: plan_records.rua_placeholder(m.group(1)), val)
+            if val and _swap(val) != val:
+                rec["value"] = _swap(val)
                 rec["placeholder"] = True
-                # The builders' own "Replace dmarc-reports@... with" sentence names
-                # the address just removed.
-                _kept = re.sub(r"Replace (?:dmarc|tls)-reports@\S+ with the mailbox or report "
+            if plan_records.has_placeholder(rec.get("value")):
+                # The page adds its own line about the placeholder, so the
+                # builders' "Replace ... with the mailbox" sentence would say it
+                # twice, or name the address just removed.
+                _kept = re.sub(r"Replace (?:(?:dmarc|tls)-reports@\S+|"
+                               + plan_records.RUA_PLACEHOLDER + r") with the mailbox or report "
                                r"service[^.]*\.\s*", "", rec.get("note") or "").strip()
                 rec["note"] = _kept or None
 
