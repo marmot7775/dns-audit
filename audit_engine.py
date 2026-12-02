@@ -7282,6 +7282,14 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         )
 
     # --- Snapshot storage & change detection ---
+    # Whether anything was stored for this domain before this audit: the
+    # snapshot written below would otherwise make every audit look like a
+    # later one, and the page's "now tracked" line would never show.
+    try:
+        _first_tracked_audit = not get_all_history(domain, limit_per_type=1)
+    except Exception:
+        _first_tracked_audit = False
+
     # Store current records for future change tracking
     try:
         store_audit_snapshots(domain, raw_results)
@@ -7298,6 +7306,8 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
 
     # Build change detection from history + current raw results
     change_detection = build_change_detection(raw_results, record_history)
+    if _first_tracked_audit:
+        change_detection = {"status": "first_audit", "changes": []}
 
     # Build consistency findings (Part 4)
     consistency = build_consistency_findings(raw_results, checks)

@@ -91,37 +91,96 @@ def store_snapshot(domain: str, record_type: str, record_value: str):
         log.debug("Snapshot store failed: %s", e)
 
 
+def store_removal(domain: str, record_type: str):
+    """Record that a type seen before is no longer published.
+
+    Stored as an empty value. Does nothing when the type was never seen, or
+    when the latest snapshot already says it is gone, so a removal is one
+    row however many audits follow it.
+    """
+    domain = domain.lower().strip()
+    record_type = record_type.lower().strip()
+    try:
+        conn = _get_conn()
+        row = conn.execute(
+            "SELECT record_value FROM dns_snapshots "
+            "WHERE domain = ? AND record_type = ? "
+            "ORDER BY timestamp DESC, id DESC LIMIT 1",
+            (domain, record_type),
+        ).fetchone()
+        if not row or not row["record_value"]:
+            return
+        conn.execute(
+            "INSERT INTO dns_snapshots (domain, record_type, record_value, record_hash) "
+            "VALUES (?, ?, ?, ?)",
+            (domain, record_type, "", _hash("")),
+        )
+        conn.commit()
+    except Exception as e:
+        log.debug("Snapshot removal store failed: %s", e)
+
+
+def _completed(raw: Any) -> bool:
+    """True when a check ran and its lookup finished. Only then does an
+    absent record mean the record is not published."""
+    if not isinstance(raw, dict) or not raw:
+        return False
+    # "error" is a verdict (no record, a broken record), not a failed lookup.
+    if raw.get("status") == "unavailable":
+        return False
+    return not (raw.get("lookup_failed") or raw.get("timed_out")
+                or raw.get("unavailable_reason") or raw.get("error"))
+
+
+def _hostname(value: Any) -> str:
+    """A hostname as stored: DNS names compare without regard to case."""
+    return str(value or "").strip().lower().rstrip(".")
+
+
 def store_audit_snapshots(domain: str, raw_results: Dict[str, Any]):
     """Store snapshots for all records discovered during an audit.
 
     Extracts records from the raw_results dict produced by audit checks.
+    Several records at one name are stored together, sorted, so the order a
+    resolver happened to answer in is not a change. A type this audit looked
+    up and found nothing for is stored as a removal.
     """
     domain = domain.lower().strip()
 
+    def _put(record_type: str, value: str, raw: Any):
+        if value:
+            store_snapshot(domain, record_type, value)
+        elif _completed(raw) and not raw.get("malformed_record"):
+            # A record that is published but cannot be read is not removed.
+            store_removal(domain, record_type)
+
+    def _txt(raw: Dict[str, Any], key: str = "record") -> str:
+        several = raw.get("multiple_records")
+        if several and len(several) > 1:
+            return " | ".join(sorted(str(r) for r in several))
+        return raw.get(key) or ""
+
     # DMARC
-    dmarc = raw_results.get("dmarc", {})
-    if dmarc.get("record"):
-        store_snapshot(domain, "dmarc", dmarc["record"])
+    dmarc = raw_results.get("dmarc") or {}
+    _put("dmarc", _txt(dmarc), dmarc)
 
     # SPF
-    spf = raw_results.get("spf", {})
-    if spf.get("record"):
-        store_snapshot(domain, "spf", spf["record"])
+    spf = raw_results.get("spf") or {}
+    _put("spf", _txt(spf), spf)
 
     # MX (join sorted MX hosts as a single string for hashing)
-    mx = raw_results.get("mx", {})
+    mx = raw_results.get("mx") or {}
     mx_records = mx.get("records") or []
     mx_details = mx.get("mx_details") or []
     if mx_records:
-        mx_str = "; ".join(sorted(mx_records))
-        store_snapshot(domain, "mx", mx_str)
-    elif mx_details:
-        mx_str = "; ".join(sorted(d.get("hostname", "") for d in mx_details if d.get("hostname")))
-        if mx_str:
-            store_snapshot(domain, "mx", mx_str)
+        mx_str = "; ".join(sorted(str(r).lower() for r in mx_records))
+    else:
+        mx_str = "; ".join(sorted(_hostname(d.get("hostname")) for d in mx_details if d.get("hostname")))
+    _put("mx", mx_str, mx)
 
-    # DKIM (store each discovered selector's record)
-    dkim = raw_results.get("dkim", {})
+    # DKIM (store each discovered selector's record). A selector probe
+    # cannot prove a key is gone, so no removal is stored here.
+    dkim = raw_results.get("dkim") or {}
     for sel in dkim.get("found_selectors", []):
         selector_name = sel.get("selector", "")
         record = sel.get("record", "")
@@ -129,44 +188,40 @@ def store_audit_snapshots(domain: str, raw_results: Dict[str, Any]):
             store_snapshot(domain, f"dkim:{selector_name}", record)
 
     # MTA-STS
-    mta_sts = raw_results.get("mta_sts", {})
-    if mta_sts.get("txt_record"):
-        store_snapshot(domain, "mta-sts", mta_sts["txt_record"])
+    mta_sts = raw_results.get("mta_sts") or {}
+    _put("mta-sts", mta_sts.get("txt_record") or "", mta_sts)
 
     # TLS-RPT
-    tls_rpt = raw_results.get("tls_rpt", {})
-    if tls_rpt.get("record"):
-        store_snapshot(domain, "tls-rpt", tls_rpt["record"])
+    tls_rpt = raw_results.get("tls_rpt") or {}
+    _put("tls-rpt", _txt(tls_rpt), tls_rpt)
 
     # DANE (store per MX host, the host's TLSA RRset as one string)
-    dane = raw_results.get("dane", {})
+    dane = raw_results.get("dane") or {}
     for tlsa in dane.get("tlsa_records", []):
-        mx_host = tlsa.get("mx_host", "")
+        mx_host = _hostname(tlsa.get("mx_host"))
         record = "; ".join(sorted(r.get("raw", "") for r in tlsa.get("records") or []))
         if mx_host and record:
             store_snapshot(domain, f"dane:{mx_host}", record)
 
     # DNSSEC
-    dnssec = raw_results.get("dnssec", {})
-    if dnssec.get("dnskey_record"):
-        store_snapshot(domain, "dnssec", dnssec["dnskey_record"])
+    dnssec = raw_results.get("dnssec") or {}
+    _put("dnssec", dnssec.get("dnskey_record") or "", dnssec)
 
     # CAA
-    caa = raw_results.get("caa", {})
-    caa_records = caa.get("records") or []
-    if caa_records:
-        caa_str = "; ".join(sorted(
-            c["raw"] if isinstance(c, dict) else str(c)
-            for c in caa_records
-        ))
-        store_snapshot(domain, "caa", caa_str)
+    caa = raw_results.get("caa") or {}
+    caa_str = "; ".join(sorted(
+        c["raw"] if isinstance(c, dict) else str(c)
+        for c in caa.get("records") or []
+    ))
+    _put("caa", caa_str, caa)
 
-    # Nameservers
-    ns = raw_results.get("nameservers", {})
+    # Nameservers. No removal: a domain with no nameservers does not resolve,
+    # and an empty list here is a lookup that did not finish.
+    ns = raw_results.get("nameservers") or {}
     ns_list = ns.get("nameservers") or []
     if ns_list:
         ns_str = "; ".join(sorted(
-            n["hostname"] if isinstance(n, dict) else str(n)
+            _hostname(n["hostname"] if isinstance(n, dict) else n)
             for n in ns_list
         ))
         store_snapshot(domain, "nameservers", ns_str)

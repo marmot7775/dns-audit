@@ -978,6 +978,9 @@ def check_tls_rpt(domain: str) -> Dict[str, Any]:
 
     record = rpt_records[0]
     result["record"] = record
+    if len(rpt_records) > 1:
+        # Every record, for change tracking: which one answers first varies.
+        result["multiple_records"] = list(rpt_records)
     tags, tag_issues = _validate_tls_rpt_record(record, domain)
     result["tags"] = tags
     result["issues"].extend(tag_issues)

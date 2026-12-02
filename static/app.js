@@ -1148,11 +1148,9 @@ function renderResults(data, selector = '') {
         }
         // Attach change detection history to each check card
         if (data.change_detection && data.change_detection.changes) {
-            const checkName = (check.name || '').toLowerCase().replace(/\s+/g, '');
-            const relevant = data.change_detection.changes.filter(c => {
-                const rt = (c.record_type || '').toLowerCase().replace(/[:\s]/g, '');
-                return rt === checkName || rt.startsWith(checkName);
-            });
+            // The server names the card each change belongs on. Matching
+            // the record type against the card name left "mx" off "MX Records".
+            const relevant = data.change_detection.changes.filter(c => c.card === check.name);
             if (relevant.length > 0) {
                 check._change_history = relevant;
             }

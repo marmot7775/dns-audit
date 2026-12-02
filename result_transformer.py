@@ -2864,6 +2864,10 @@ _RECORD_TYPE_LABELS = {
 }
 
 
+# Shown in place of the value on the side of a change where nothing is published.
+_NO_RECORD_PUBLISHED = "(no record published)"
+
+
 def _classify_change(record_type: str, old_value: str, new_value: str) -> Dict:
     """Analyze what specifically changed between two record values and whether
     the change is an improvement or regression."""
@@ -2980,7 +2984,9 @@ def _normalize_record_for_comparison(value: str) -> str:
 
     Strips extra spaces, standardizes semicolon/space patterns (e.g. both
     ``p=quarantine;sp=reject`` and ``p=quarantine; sp=reject`` become the same
-    canonical form), and lowercases for comparison purposes.
+    canonical form). Letter case is kept: a DKIM key and the local part of a
+    reporting address are case sensitive. Hostname record types are compared
+    without case by the caller.
     """
     import re
     if not value:
@@ -3007,28 +3013,47 @@ def build_change_detection(
 
     changes = []
 
-    def _changed_pairs(snapshots):
+    def _comparable(record_type, value):
+        value = _normalize_record_for_comparison(value)
+        # These types hold hostnames, which compare without regard to case.
+        # Rows stored before hostnames were lowercased are still in the table.
+        if record_type in ("mx", "nameservers") or record_type.startswith("dane:"):
+            value = value.lower()
+        return value
+
+    def _changed_pairs(snapshots, record_type=""):
         """Consecutive (older, newer) snapshots that differ beyond whitespace
         (e.g. semicolon spacing from record normalization across runs)."""
         for i in range(len(snapshots) - 1):
             newer, older = snapshots[i], snapshots[i + 1]
-            if _normalize_record_for_comparison(newer["record_value"]) == \
-                    _normalize_record_for_comparison(older["record_value"]):
+            if _comparable(record_type, newer["record_value"]) == \
+                    _comparable(record_type, older["record_value"]):
                 continue
             if newer["record_hash"] != older["record_hash"]:
                 yield older, newer
 
     for record_type in _RECORD_TYPE_LABELS:
-        for older, newer in _changed_pairs(history.get(record_type, [])):
-            classification = _classify_change(
-                record_type, older["record_value"], newer["record_value"]
-            )
+        for older, newer in _changed_pairs(history.get(record_type, []), record_type):
+            label = _RECORD_TYPE_LABELS[record_type]
+            old_value, new_value = older["record_value"], newer["record_value"]
+            if not new_value:
+                # An empty snapshot is a removal: the type was published and
+                # a completed lookup no longer finds it.
+                classification = {"description": f"{label} record removed", "is_improvement": False}
+                new_value = _NO_RECORD_PUBLISHED
+            elif not old_value:
+                classification = {"description": f"{label} record published again", "is_improvement": True}
+                old_value = _NO_RECORD_PUBLISHED
+            else:
+                classification = _classify_change(record_type, old_value, new_value)
             changes.append({
                 "record_type": record_type,
-                "record_label": _RECORD_TYPE_LABELS[record_type],
+                "record_label": label,
+                # The card the page shows this change on, by its exact name.
+                "card": label,
                 "timestamp": newer["timestamp"],
-                "old_value": older["record_value"],
-                "new_value": newer["record_value"],
+                "old_value": old_value,
+                "new_value": new_value,
                 "description": classification["description"],
                 "is_improvement": classification["is_improvement"],
             })
@@ -3047,10 +3072,11 @@ def build_change_detection(
             is_improvement = None
         else:
             continue
-        for older, newer in _changed_pairs(snapshots):
+        for older, newer in _changed_pairs(snapshots, rt):
             changes.append({
                 "record_type": rt,
                 "record_label": label,
+                "card": "DKIM" if rt.startswith("dkim:") else "DANE",
                 "timestamp": newer["timestamp"],
                 "old_value": older["record_value"],
                 "new_value": newer["record_value"],
