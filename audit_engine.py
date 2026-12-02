@@ -129,6 +129,31 @@ def _is_private_ip(ip_str: str) -> bool:
     except ValueError:
         return True  # Reject unparseable IPs
 
+# Address space no resolver on the public internet can reach a nameserver
+# in: private use (RFC 1918), loopback, link-local, shared address space
+# (RFC 6598), "this network", and for IPv6 unique local, link-local, loopback
+# and unspecified. The documentation ranges of RFC 5737 and RFC 3849 are left
+# out on purpose: they never appear in a working zone, and this project's
+# test zones are written in them.
+_NS_UNROUTABLE_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+    "169.254.0.0/16", "100.64.0.0/10", "0.0.0.0/8",
+    "fc00::/7", "fe80::/10", "::1/128", "::/128",
+))
+
+
+def _ns_address_unroutable(ip_str: str) -> bool:
+    """True when a nameserver address cannot be reached from the internet."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return any(addr.version == net.version and addr in net for net in _NS_UNROUTABLE_NETWORKS)
+
+
 from checks_extra import check_mta_sts, check_tls_rpt, check_bimi
 from mx_check import check_mx
 import spf_syntax
@@ -4034,8 +4059,17 @@ def _raw_check_nameservers(domain: str) -> Dict[str, Any]:
             ns_info["lookup_failed"] = failed
             return ns_info, None
 
-        # Use first IPv4 address for the query
-        ns_ip = ns_info["ipv4"][0] if ns_info["ipv4"] else ns_info["ipv6"][0]
+        # A nameserver whose every address is private, loopback or
+        # link-local answers nobody outside its own network. It resolves,
+        # but it is not a working nameserver for the internet.
+        _routable = [ip for ip in ns_info["ipv4"] + ns_info["ipv6"]
+                     if not _ns_address_unroutable(ip)]
+        if not _routable:
+            ns_info["unreachable"] = True
+            return ns_info, None
+
+        # Use the first reachable address for the query, IPv4 before IPv6
+        ns_ip = _routable[0]
         if _is_private_ip(ns_ip):
             return ns_info, None
         try:
@@ -4079,16 +4113,29 @@ def _raw_check_nameservers(domain: str) -> Dict[str, Any]:
     probed = list(_probe_executor.map(_probe_ns, sorted(ns_hostnames)))
     ns_details = [info for info, _ in probed]
 
+    # Networks are counted from the addresses the internet can reach: a
+    # private address is not a second network path.
     networks_v4 = set()
+    networks_v6 = set()
     for ns_info in ns_details:
         for ip_str in ns_info["ipv4"]:
+            if _ns_address_unroutable(ip_str):
+                continue
             try:
                 networks_v4.add(str(ipaddress.IPv4Network(f"{ip_str}/24", strict=False)))
+            except (ValueError, TypeError):
+                pass
+        for ip_str in ns_info["ipv6"]:
+            if _ns_address_unroutable(ip_str):
+                continue
+            try:
+                networks_v6.add(str(ipaddress.IPv6Network(f"{ip_str}/48", strict=False)))
             except (ValueError, TypeError):
                 pass
 
     result["nameservers"] = ns_details
     result["networks"] = list(networks_v4)
+    result["networks_v6"] = list(networks_v6)
 
     auth_results = []
     soa_serials = {}
@@ -4206,9 +4253,38 @@ def _raw_check_nameservers(domain: str) -> Dict[str, Any]:
             "Remove the lame nameserver records or fix their DNS entries.",
         )
 
+    # 2b. Nameservers that resolve only to addresses the internet cannot reach
+    unreachable_ns = [ns for ns in ns_details if ns.get("unreachable")]
+    if unreachable_ns:
+        _n = len(unreachable_ns)
+        _listed = ", ".join(
+            f"{ns['hostname']} ({', '.join(ns['ipv4'] + ns['ipv6'])})" for ns in unreachable_ns
+        )
+        _left = sum(1 for ns in ns_details if ns["resolves"] and not ns.get("unreachable"))
+        _add_issue(
+            "error",
+            f"{_n} nameserver{'s' if _n != 1 else ''} at a private address, unreachable from the internet",
+            f"{'These nameservers resolve' if _n != 1 else 'This nameserver resolves'} only to "
+            f"private, loopback or link-local addresses: {_listed}. Nothing on the internet can "
+            f"reach such an address, so resolvers that pick {'one of them' if _n != 1 else 'it'} "
+            f"time out and retry elsewhere, and the domain has {_left} working "
+            f"nameserver{'s' if _left != 1 else ''}, not {result['ns_count']}.",
+            f"Point {'these nameservers' if _n != 1 else 'this nameserver'} at a public address, "
+            f"or remove {'them' if _n != 1 else 'it'} from the NS records here and at the registrar.",
+        )
+
     # 3. Network diversity check
-    resolving_ns = [ns for ns in ns_details if ns["resolves"]]
-    if len(networks_v4) == 1 and len(resolving_ns) >= 2:
+    resolving_ns = [ns for ns in ns_details if ns["resolves"] and not ns.get("unreachable")]
+    if len(networks_v4) == 0 and len(networks_v6) == 1 and len(resolving_ns) >= 2:
+        _add_issue(
+            "warning",
+            "All nameservers on the same IPv6 /48 network",
+            "All nameservers have IPv6 addresses only, and all of them sit in the same /48 "
+            "network block. A network outage, routing issue, or datacenter failure could take "
+            "down all nameservers simultaneously.",
+            "Use nameservers on different networks, ideally from different providers.",
+        )
+    elif len(networks_v4) == 1 and len(resolving_ns) >= 2:
         _add_issue(
             "warning",
             "All nameservers on the same /24 network",

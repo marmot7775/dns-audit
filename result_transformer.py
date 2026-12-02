@@ -9925,8 +9925,17 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
     # Details
     details = []
 
-    # NS count
-    if ns_count >= 3:
+    # NS count. A nameserver at a private address is published but answers
+    # nobody on the internet, so it is not counted as redundancy.
+    unreachable = [ns for ns in nameservers if ns.get("unreachable")]
+    usable = ns_count - len(unreachable)
+    if unreachable:
+        details.append({
+            "type": "error" if usable < 2 else "warning",
+            "text": (f"{usable} of {ns_count} nameservers reachable from the internet"
+                     + (" (single point of failure)" if usable == 1 else "")),
+        })
+    elif ns_count >= 3:
         details.append({"type": "good", "text": f"{ns_count} nameservers configured (good redundancy)"})
     elif ns_count == 2:
         details.append({"type": "good", "text": "2 nameservers configured (minimum redundancy)"})
@@ -9934,7 +9943,7 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
         details.append({"type": "error", "text": "Only 1 nameserver (single point of failure)"})
 
     # Resolution and authoritative status
-    resolving = [ns for ns in nameservers if ns.get("resolves")]
+    resolving = [ns for ns in nameservers if ns.get("resolves") and not ns.get("unreachable")]
     not_resolving = [ns for ns in nameservers if not ns.get("resolves")]
     if not_resolving:
         for ns in not_resolving:
@@ -9945,6 +9954,8 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
     if resolving:
         for ns in resolving:
             ip = ns.get("ipv4", [""])[0] if ns.get("ipv4") else ""
+            if not ip and ns.get("ipv6"):
+                ip = ns["ipv6"][0]
             ip_part = f" ({ip})" if ip else ""
             auth = ns.get("authoritative")
             rtt = ns.get("response_time_ms")
@@ -9958,7 +9969,10 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
                 ipv4_str = ", ".join(ns.get("ipv4", []))
                 ipv6_count = len(ns.get("ipv6", []))
                 ip_info = ipv4_str
-                if ipv6_count:
+                if ipv6_count and not ipv4_str:
+                    # IPv6 only: the address itself, not "( + 1 IPv6)".
+                    ip_info = ", ".join(ns.get("ipv6", []))
+                elif ipv6_count:
                     ip_info += f" + {ipv6_count} IPv6"
                 if ip_info:
                     details.append({"type": "good", "text": f"{ns['hostname']} resolves ({ip_info})"})
@@ -9976,6 +9990,8 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
     # Network diversity
     if len(networks) >= 2:
         details.append({"type": "good", "text": f"Network diversity: {len(networks)} distinct /24 networks"})
+    elif not networks and len(raw.get("networks_v6") or []) >= 2:
+        details.append({"type": "good", "text": f"Network diversity: {len(raw['networks_v6'])} distinct IPv6 /48 networks"})
 
     # Providers
     if providers:
@@ -10011,7 +10027,9 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
             details.append(_issue_to_detail(issue))
 
     # Verdict
-    if providers:
+    if unreachable:
+        verdict = f"{usable} of {ns_count} nameservers reachable"
+    elif providers:
         verdict = ", ".join(providers)
     else:
         verdict = f"{ns_count} nameserver{'s' if ns_count != 1 else ''}"
