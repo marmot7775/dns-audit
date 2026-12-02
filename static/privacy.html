@@ -85,7 +85,7 @@
         <section class="dbis-section">
             <h2>Your IP address</h2>
             <p>Your IP address is not written to the audit log, and the application does not write it to any other file. It is used two ways, both of them in memory.</p>
-            <p>Rate limiting counts recent requests per IP so that one client cannot flood the service. Each address holds only the timestamps from the last 60 seconds, and the entry is dropped once that window empties.</p>
+            <p>Rate limiting counts recent requests per IP so that one client cannot flood the service. There are three counts: one for audits, PDF downloads and certificate log retries, one for the checks of a single record in the plan, and one for the notes the APRF Report Reader and Header Decoder send. The first two count your requests from the last 60 seconds, the third from the last hour. Once a minute the server deletes every request time that has fallen outside its window, and every address with none left, so your address is gone from memory within two minutes of your last audit, and within an hour and a minute of your last use of either tool. A restart clears all three.</p>
             <p>The daily visitor token is a truncated SHA-256 hash of your IP address, your user agent, today's date, and a random value the server generates when it starts. That random value is not written anywhere and does not survive a restart, so the token cannot be turned back into an address. Because the date is part of the hash, the same visitor hashes to something different tomorrow. It exists so usage counts can tell one heavy user from twenty light ones inside a single day, and it deliberately cannot follow anyone across days.</p>
             <p>The web server in front of the application keeps an access log of each page and audit request: the time, the method, the path, the status code, the size of the response, and how long it took. It leaves out your IP address and your user agent.</p>
             <p>When the web server hits an error on a request, such as a file that does not exist, it writes a line to its error log that includes your IP address after the word <code>client</code>, and those lines are kept for 14 days.</p>
@@ -140,7 +140,7 @@
         <section class="dbis-section">
             <h2>Changes</h2>
             <p>This page describes the tool as it works today. When the tool changes, this page changes with it.</p>
-            <p><strong>Last updated:</strong> 9 November 2026</p>
+            <p><strong>Last updated:</strong> 2 December 2026</p>
         </section>
     </main>
     <footer class="site-footer">

@@ -4,6 +4,9 @@ DNS Security Auditor - FastAPI Server
 GET  /api/audit?domain=example.com   -- run full audit (JSON)
 GET  /api/audit/stream?domain=...    -- audit progress (SSE)
 GET  /api/audit/{domain}/pdf         -- download PDF report
+GET  /api/ct?domain=...              -- the Certificate Transparency card, asked again
+GET  /api/step-check?domain=...      -- is one change-set record live (keeps nothing)
+POST /api/usage                      -- usage notes from the two sister tools
 GET  /api/health                     -- health check (DNS resolution, running commit)
 GET  /                               -- serve frontend
 GET  /static/*                       -- serve static assets
@@ -17,6 +20,7 @@ Usage:
 """
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import json
@@ -512,7 +516,18 @@ _init_sentry()
 # App
 # ============================================================
 
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    """Run the per-IP table sweep for as long as the process serves."""
+    sweeper = asyncio.create_task(_sweep_ip_tables_forever())
+    try:
+        yield
+    finally:
+        sweeper.cancel()
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     title="dns-audit.com",
     description=(
         "Comprehensive DNS and email security auditing API. "
@@ -617,6 +632,11 @@ app.add_middleware(HeadAsGetMiddleware)
 
 _rate_limits: dict = defaultdict(list)
 _rate_lock = threading.Lock()
+# Step checks count against their own allowance, same window. Walking a change
+# set is one uncached lookup per step, and drawing those from the audit
+# allowance used it up before the re-audit and the PDF the plan ends on.
+_step_limits: dict = defaultdict(list)
+STEP_CHECK_RATE_MAX = 30
 _RATE_LIMIT_MAX_IPS = RATE_LIMIT_MAX_IPS
 
 _active_audits = 0
@@ -722,42 +742,54 @@ def _get_client_ip(request: Request) -> str:
 
 def _check_rate_limit(client_ip: str) -> bool:
     """Return True if the request is allowed, False if rate-limited."""
+    return _rate_allowed(_rate_limits, client_ip, RATE_LIMIT_MAX)
+
+
+def _rate_allowed(table: dict, client_ip: str, limit: int) -> bool:
+    """One request against one per-IP table. An address with nothing left
+    inside the window is removed by _sweep_ip_tables, not only when that
+    address calls again."""
     now = time.time()
     with _rate_lock:
         # Evict stale entries if dict grows too large
-        if len(_rate_limits) > _RATE_LIMIT_MAX_IPS:
+        if len(table) > _RATE_LIMIT_MAX_IPS:
             stale = [
-                ip for ip, ts_list in _rate_limits.items()
+                ip for ip, ts_list in table.items()
                 if not ts_list or now - ts_list[-1] > RATE_LIMIT_WINDOW
             ]
             for ip in stale:
-                _rate_limits.pop(ip, None)
+                table.pop(ip, None)
             # If still too large, drop the half with the oldest last-seen timestamps
-            if len(_rate_limits) > _RATE_LIMIT_MAX_IPS:
+            if len(table) > _RATE_LIMIT_MAX_IPS:
                 sorted_ips = sorted(
-                    _rate_limits.items(),
+                    table.items(),
                     key=lambda kv: max(kv[1]) if kv[1] else 0,
                 )
-                drop_count = len(_rate_limits) // 2
+                drop_count = len(table) // 2
                 for ip, _ in sorted_ips[:drop_count]:
-                    _rate_limits.pop(ip, None)
+                    table.pop(ip, None)
 
         # Prune old timestamps
         timestamps = [
-            ts for ts in _rate_limits[client_ip]
+            ts for ts in table[client_ip]
             if now - ts < RATE_LIMIT_WINDOW
         ]
         if not timestamps:
             # Clean up empty entries instead of keeping them
-            _rate_limits.pop(client_ip, None)
-            _rate_limits[client_ip] = [now]
+            table.pop(client_ip, None)
+            table[client_ip] = [now]
             return True
-        if len(timestamps) >= RATE_LIMIT_MAX:
-            _rate_limits[client_ip] = timestamps
+        if len(timestamps) >= limit:
+            table[client_ip] = timestamps
             return False
         timestamps.append(now)
-        _rate_limits[client_ip] = timestamps
+        table[client_ip] = timestamps
     return True
+
+
+def _step_check_allowed(client_ip: str) -> bool:
+    """The step check's own allowance, so it never spends the audit's."""
+    return _rate_allowed(_step_limits, client_ip, STEP_CHECK_RATE_MAX)
 
 
 # ============================================================
@@ -1469,10 +1501,11 @@ async def step_check_endpoint(
     The results page calls this after the owner publishes a step. It does its
     own lookup on a resolver with no cache (not the audit cache, not the
     shared DNS answer cache), reads one name, and keeps nothing: no cache
-    entry, no audit-log line. Rate limited with /api/audit.
+    entry, no audit-log line. Rate limited by itself (STEP_CHECK_RATE_MAX
+    per IP per window), apart from /api/audit.
     """
     client_ip = _get_client_ip(request)
-    if not _check_rate_limit(client_ip):
+    if not _step_check_allowed(client_ip):
         return JSONResponse(
             status_code=429,
             content={"detail": "Rate limit exceeded. Please wait a minute before trying again."},
@@ -1754,6 +1787,7 @@ _USAGE_PER_HOUR = 120
 # Visit notes count against their own allowance, so they cannot use up the
 # slots a read note needs.
 _USAGE_VISITS_PER_HOUR = 60
+_USAGE_WINDOW = 3600
 _usage_hits: dict = defaultdict(list)
 _usage_lock = threading.Lock()
 
@@ -1765,13 +1799,49 @@ def _usage_allowed(client_ip: str, visit: bool = False) -> bool:
     with _usage_lock:
         if len(_usage_hits) > _RATE_LIMIT_MAX_IPS:
             _usage_hits.clear()
-        hits = [t for t in _usage_hits[key] if now - t < 3600]
+        hits = [t for t in _usage_hits[key] if now - t < _USAGE_WINDOW]
         if len(hits) >= limit:
             _usage_hits[key] = hits
             return False
         hits.append(now)
         _usage_hits[key] = hits
         return True
+
+
+# How often the per-IP tables are swept. The privacy page gives this number.
+_IP_SWEEP_INTERVAL = 60
+
+
+def _sweep_ip_tables(now: Optional[float] = None) -> None:
+    """Delete every request time that has fallen outside its window, and
+    every address with none left, from all three per-IP tables. Without this
+    an address stayed in memory until it called again or the process
+    restarted, and the privacy page said otherwise."""
+    if now is None:
+        now = time.time()
+    with _rate_lock:
+        for table in (_rate_limits, _step_limits):
+            _sweep_table(table, now, RATE_LIMIT_WINDOW)
+    with _usage_lock:
+        _sweep_table(_usage_hits, now, _USAGE_WINDOW)
+
+
+def _sweep_table(table: dict, now: float, window: int) -> None:
+    for key in list(table):
+        kept = [t for t in table[key] if now - t < window]
+        if kept:
+            table[key] = kept
+        else:
+            del table[key]
+
+
+async def _sweep_ip_tables_forever() -> None:
+    while True:
+        await asyncio.sleep(_IP_SWEEP_INTERVAL)
+        try:
+            _sweep_ip_tables()
+        except Exception as e:
+            log.warning("Per-IP table sweep failed: %s", e)
 
 
 def _usage_entry(note: dict) -> Optional[dict]:

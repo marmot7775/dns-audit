@@ -428,7 +428,7 @@ def test_the_endpoint_refuses_what_it_should_not_look_up(client, params):
 
 def test_the_endpoint_is_rate_limited(client, monkeypatch):
     c, server = client
-    monkeypatch.setattr(server, "_check_rate_limit", lambda ip: False)
+    monkeypatch.setattr(server, "_step_check_allowed", lambda ip: False)
     r = c.get("/api/step-check", params={"domain": DOMAIN, "host": DM, "type": "TXT"})
     assert r.status_code == 429
 
