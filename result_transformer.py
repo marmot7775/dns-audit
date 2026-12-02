@@ -1526,9 +1526,7 @@ def _pct_kept_note(record: Optional[str]) -> Optional[str]:
     pct = _dmarc_pct_kept(record)
     if pct is None:
         return None
-    return (f"This record keeps pct={pct} as published, so the policy still applies "
-            f"to the same share of failing mail. If you have already removed pct, "
-            f"leave it out here too.")
+    return plan_records.pct_kept_note(pct)
 
 
 # ── Doc 92: plain row heads and who makes the change ──────
