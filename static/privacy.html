@@ -62,6 +62,7 @@
                 <li>your browser family and operating system family, as one short label like <code>Firefox / Windows</code>. No version numbers, and the full user-agent string your browser sends is not written down.</li>
                 <li>whether the request looks like a bot rather than a person</li>
                 <li>whether it came from the web form, the streaming endpoint, or a PDF download</li>
+                <li>whether the domain publishes an APRF record, as one word: none, published, ignored, or unavailable when the lookup did not finish. It is written only when that check ran, and it describes the domain, not you.</li>
                 <li>whether the answer came from the server's memory rather than a new run: the same audit asked for again within five minutes, or a request that arrived while the same audit was already running</li>
                 <li>a daily visitor token, described below</li>
                 <li>the hostname of the page that linked you here, if your browser sent one. The path and query string are dropped, so a link from a private forum thread records the forum, not the thread.</li>
