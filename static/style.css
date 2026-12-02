@@ -476,6 +476,13 @@ main {
     display: none;
 }
 
+/* A selector in use stays in view on the results page: hidden with its
+   value kept, it was sent with every later audit and could not be seen or
+   cleared. */
+.audit-input-section.compact.has-selector .selector-toggle-row {
+    display: block;
+}
+
 /* On a results page the pills stay, above the domain box, so the reader
    can see which question was asked and ask another for the same domain. */
 .audit-input-section.compact .scope-selector {

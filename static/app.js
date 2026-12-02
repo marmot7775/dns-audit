@@ -352,6 +352,33 @@ document.getElementById('selector-toggle').addEventListener('click', () => {
     }
 });
 
+// A selector belongs to the domain it was run with. selectorDomain is that
+// domain, or null while the field holds a value the reader has just typed
+// (or a shared link carried) and no audit has used yet.
+let selectorDomain = null;
+document.getElementById('selector-input').addEventListener('input', () => { selectorDomain = null; });
+
+// The selector this audit of this domain should send. A value left over from
+// another domain is cleared first: the results page used to hide the field
+// and keep its value, so the next domain was graded against a selector
+// nobody named for it. While a selector is in use the field stays on the
+// results page (has-selector), where it can be read and changed.
+function selectorFor(domain) {
+    const input = document.getElementById('selector-input');
+    if (!input) return '';
+    if (input.value.trim() && selectorDomain && selectorDomain !== domain) {
+        input.value = '';
+        document.getElementById('selector-field').classList.remove('visible');
+        const toggle = document.getElementById('selector-toggle');
+        toggle.classList.remove('active');
+        toggle.setAttribute('aria-expanded', 'false');
+    }
+    const value = input.value.trim();
+    if (value) selectorDomain = domain;
+    document.querySelector('.audit-input-section')?.classList.toggle('has-selector', !!value);
+    return value;
+}
+
 // -- Check URL for domain parameter on load --
 document.addEventListener('DOMContentLoaded', () => {
     const params = new URLSearchParams(window.location.search);
@@ -568,7 +595,7 @@ async function runAudit(domain) {
     showLoading();
     hideResults();
 
-    const selectorVal = document.getElementById('selector-input')?.value?.trim() || '';
+    const selectorVal = selectorFor(domain);
     let streamUrl = `${API_BASE}/audit/stream?domain=${encodeURIComponent(domain)}`;
     if (selectorVal) streamUrl += `&selector=${encodeURIComponent(selectorVal)}`;
     if (currentScope && currentScope !== 'complete') streamUrl += `&scope=${encodeURIComponent(currentScope)}`;
