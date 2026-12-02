@@ -38,7 +38,7 @@ def test_failing_audit_shows_the_help_note(browser, fixture_result):
     d["checks"][0]["status"] = "fail"
     note = _note(browser, d)
     assert note["shown"] and not note["hidden"]
-    assert "If you'd like help with these changes" in note["text"]
+    assert "I'm Neil Anuskiewicz, and I built this audit." in note["text"]
     assert "Message me on LinkedIn" in note["text"]
 
 

@@ -5511,9 +5511,12 @@ function _renderContactNote(failCount, warnCount, unavailableCount, sendsMail) {
     // LinkedIn only. Cloudflare obfuscates addresses in HTML responses, not
     // in app.js, so an address here would sit in plain text in the script.
     // The footer on the same page carries the protected email link.
-    const linkedin = '<a href="https://www.linkedin.com/in/neilanuskiewicz/" target="_blank" rel="noopener">Message me on LinkedIn</a>.';
+    const linkedinLink = '<a href="https://www.linkedin.com/in/neilanuskiewicz/" target="_blank" rel="noopener">Message me on LinkedIn</a>';
+    const linkedin = linkedinLink + '.';
     if (failCount > 0 || warnCount > 0) {
-        note.innerHTML = "If you'd like help with these changes, I do this work for clients. " + linkedin;
+        note.innerHTML = "I'm Neil Anuskiewicz, and I built this audit. I fix findings like these for clients. "
+            + linkedinLink
+            + " with the domain, and I'll tell you whether it needs me or an hour of your own time.";
         note.classList.remove('is-hidden');
     } else if (sendsMail && !unavailableCount) {
         note.innerHTML = "No problems found in this domain's DNS. If its mail still goes to spam, "

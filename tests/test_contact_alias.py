@@ -72,13 +72,14 @@ def test_the_results_note_links_to_linkedin_only():
     # Doc 90: a clean audit of a domain that sends mail gets its own note.
     assert "} else if (sendsMail && !unavailableCount) {" in body
     assert "No problems found in this domain's DNS." in body
-    assert "If you'd like help with these changes, I do this work for clients. " in body
+    assert "I'm Neil Anuskiewicz, and I built this audit. I fix findings like these for clients. " in body
+    assert " with the domain, and I'll tell you whether it needs me or an hour of your own time." in body
     # A domain that declares it sends no mail never gets the clean note.
     caller = src[src.index("const sendsMail"):src.index("_renderContactNote(failCount, warnCount, unavailableCount, sendsMail);")]
     for signal in ("defensive_dns", "'null_mx'", "'null_spf'"):
         assert signal in caller, signal
     assert ALIAS not in body and "mailto:" not in body
-    assert f'<a href="{LINKEDIN}" target="_blank" rel="noopener">Message me on LinkedIn</a>.' in body
+    assert f'<a href="{LINKEDIN}" target="_blank" rel="noopener">Message me on LinkedIn</a>' in body
 
 
 def test_alias_appears_in_no_other_tracked_file():
