@@ -157,7 +157,7 @@ def test_results_contact_note_offers_linkedin_only():
     app_js = _read(os.path.join(STATIC, "app.js"))
     assert "function _renderContactNote(failCount, warnCount, unavailableCount, sendsMail)" in app_js
     assert ALIAS not in app_js
-    assert "Message me on LinkedIn</a>." in app_js
+    assert "Message me on LinkedIn</a>" in app_js
     assert app_js.count('href="mailto:') == 0
 
 
