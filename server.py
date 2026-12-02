@@ -84,6 +84,35 @@ audit_logger = logging.getLogger("dns-auditor.audit")
 audit_logger.propagate = False  # don't double-log to root
 audit_logger.setLevel(logging.INFO)
 
+# When the audit log last took a line, and how many writes it refused since
+# start. A failed write never raises: logging.Handler.emit catches it and
+# hands it to handleError, which prints a traceback to stderr and moves on, so
+# the try/except around audit_logger.info caught nothing and the log could go
+# quiet for days with no line in errors.log. /api/health reports both, so a
+# monitor can see a silent log from outside.
+_audit_log_state = {"last_write": None, "write_errors": 0}
+_audit_log_state_lock = threading.Lock()
+
+
+class _AuditFileHandler(logging.handlers.RotatingFileHandler):
+    """RotatingFileHandler that records successful writes and logs failures."""
+
+    def emit(self, record):
+        self._write_failed = False
+        super().emit(record)
+        if not self._write_failed:
+            with _audit_log_state_lock:
+                _audit_log_state["last_write"] = time.time()
+
+    def handleError(self, record):
+        self._write_failed = True
+        err = sys.exc_info()[1]
+        with _audit_log_state_lock:
+            _audit_log_state["write_errors"] += 1
+        # ERROR, so it reaches errors.log and the journal, not stderr alone.
+        log.error("Audit log write failed: %s", str(err)[:200])
+
+
 try:
     _log_dir.mkdir(parents=True, exist_ok=True)
     error_file_handler = logging.handlers.RotatingFileHandler(
@@ -101,7 +130,7 @@ try:
     # thread safety. Note: with multiple uvicorn workers, RotatingFileHandler
     # can still race during rotation (both processes may rename). Acceptable
     # at this scale; use ConcurrentLogHandler if strict correctness is needed.
-    audit_handler = logging.handlers.RotatingFileHandler(
+    audit_handler = _AuditFileHandler(
         str(_log_dir / "audit.log"),
         maxBytes=10_000_000,
         backupCount=10,
@@ -394,7 +423,7 @@ def _log_audit(request: Request, domain: str, scope: Optional[str],
     try:
         audit_logger.info(json.dumps(entry))
     except Exception as e:
-        log.warning("Audit log write failed: %s", e)
+        log.error("Audit log write failed: %s", e)
 
 
 # ============================================================
@@ -1763,8 +1792,22 @@ async def usage_note(request: Request):
     try:
         audit_logger.info(json.dumps(line))
     except Exception as e:
-        log.warning("Audit log write failed: %s", e)
+        log.error("Audit log write failed: %s", e)
     return Response(status_code=204)
+
+
+def _audit_log_health() -> dict:
+    """Seconds since the audit log last took a line, and failed writes since start.
+
+    Reported, never folded into status: a quiet log on a quiet night is not a
+    fault. The age is null until the first write after a restart. A monitor
+    alerts when write errors climb, or when the age runs past a day.
+    """
+    with _audit_log_state_lock:
+        last = _audit_log_state["last_write"]
+        errors = _audit_log_state["write_errors"]
+    age = None if last is None else int(time.time() - last)
+    return {"audit_log_age_s": age, "audit_log_write_errors": errors}
 
 
 @app.get("/api/health", tags=["System"])
@@ -1818,11 +1861,13 @@ async def health():
     # Doc 102: how close the process is to the audit pools' ceiling. Reported,
     # never folded into status.
     threads = {"threads": threading.active_count(), "thread_ceiling": AUDIT_THREAD_CEILING}
+    audit_log = _audit_log_health()
     if verdict:
         return {"status": "ok", "dns_resolution": "working", **negative, **threads,
-                "version": BUILD_SHA}
+                **audit_log, "version": BUILD_SHA}
     return JSONResponse(
-        content={"status": "error", **negative, **threads, "version": BUILD_SHA},
+        content={"status": "error", **negative, **threads, **audit_log,
+                 "version": BUILD_SHA},
         status_code=500,
     )
 
