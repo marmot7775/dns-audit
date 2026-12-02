@@ -126,12 +126,19 @@ def build(domain: str, dmarc: Dict, scope: Optional[str], inbox_scopes,
     if p == "quarantine":
         if (pct and pct.strip() != "100") or scope in inbox_scopes:
             return None
+        condition = (f"Move on only when quarantine has run for {_WAIT} and your reports "
+                     "show no legitimate mail failing or landing in spam.")
+        if not _usable_rua(rec):
+            # proton.me publishes p=quarantine with no rua. The move to
+            # reject waits on reports, so the address comes first.
+            condition = ("Your record has no report address, so there are no reports to judge "
+                         "this by yet. Add rua= first, at p=quarantine, as its own step. "
+                         + condition)
         return {**base, "stage": "reject", "stage_number": 3, "set_p": "reject",
                 "title": "Stage 3 of 3: move from p=quarantine to p=reject",
                 "do": ("Change p=quarantine to p=reject and leave the rest of the record as it "
                        "is. Receivers then refuse mail that fails DMARC."),
-                "condition": (f"Move on only when quarantine has run for {_WAIT} and your reports "
-                              "show no legitimate mail failing or landing in spam.")}
+                "condition": condition}
     return None
 
 

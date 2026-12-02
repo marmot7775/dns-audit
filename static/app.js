@@ -5334,8 +5334,13 @@ function _renderProviderCard(provider, showScorecard) {
                 : row.provider_supports === false ? statusIconHtml('fail')
                 : '<span class="pi-sc-unknown">Not known</span>';
             let domainIcon;
+            // partial: published but weak (MTA-STS in testing mode). It
+            // used to arrive as no and show the same icon as a record that
+            // is not there at all.
             if (row.domain_status === 'yes') domainIcon = statusIconHtml('pass');
-            else if (row.domain_status === 'no') domainIcon = statusIconHtml('warn');
+            else if (row.domain_status === 'partial') domainIcon = statusIconHtml('warn');
+            else if (row.domain_status === 'broken') domainIcon = statusIconHtml('fail');
+            else if (row.domain_status === 'no') domainIcon = statusIconHtml('absent');
             else if (row.domain_status === 'n/a') domainIcon = 'N/A';
             else domainIcon = statusIconHtml('unavailable');
             html += `<tr>

@@ -31,7 +31,8 @@ from datetime import datetime, timezone
 from html import escape as _e
 
 from dkim_formatter import analyze_dkim_key_strength, dkim_record_problems, parse_dkim_tags
-from spf_recursive import lookup_count_text, lookup_ratio_text, spf_lookup_band
+from spf_recursive import (is_broad_range, lookup_count_text, lookup_ratio_text,
+                           spf_lookup_band)
 import plan_records
 from plan_records import dkim_selector_records
 from dmarc_tree_walk import _psl_org_domain, _tld_extract
@@ -1057,6 +1058,13 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
         # one the domain genuinely does not publish.
         if st == "unavailable":
             continue
+        # A check that does not apply (a null MX or null SPF domain, where
+        # DKIM, MTA-STS, TLS-RPT, BIMI and DANE are waived) is not a gap the
+        # domain could close. example.com read 3/9 with five of the nine
+        # cards saying "Does not apply"; it publishes everything it can,
+        # which is 3/4.
+        if c.get("pill_label") == PILL_NOT_APPLICABLE:
+            continue
         assessed += 1
         # "configured" is set by the transform layer from the check result
         # itself (a record was found), not guessed here from pill_label text.
@@ -1855,7 +1863,7 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
             _missing_row["host"] = _first_host
             _missing_row["record"] = _first_rec
             _missing_row["host_note"] = (
-                f"Replace dmarc-reports@{_first_host[len('_dmarc.'):]} with the mailbox or "
+                f"Replace {plan_records.RUA_PLACEHOLDER} with the mailbox or "
                 "report service that should receive the reports.")
         if _registry.get("suffix"):
             _sfx = _registry["suffix"]
@@ -1872,7 +1880,7 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
                 _missing_row["host"] = f"_dmarc.{_owner}"
                 _missing_row["record"] = _rec
                 _missing_row["host_note"] = (
-                    f"Replace dmarc-reports@{_owner} with the mailbox or report service that "
+                    f"Replace {plan_records.RUA_PLACEHOLDER} with the mailbox or report service that "
                     f"should receive the reports. The record at {_sfx} is the registry's, and "
                     "you cannot change it.")
         items.append(_missing_row)
@@ -1951,7 +1959,8 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
                 # published one with a report address added, at the domain the
                 # record lives at (the parent, for an inherited record).
                 _rua_home = dmarc.get("inherited_from") or domain
-                _rua_addr = f"dmarc-reports@{_rua_home}" if _rua_home else None
+                _rua_addr = (f"{plan_records.RUA_PLACEHOLDER}@{_rua_home}"
+                             if _rua_home else None)
                 _rua_row: Dict[str, Any] = {"priority": "high", "protocol": "DMARC",
                             "action": "Add aggregate reporting (rua=)",
                             "plain_head": "You get no reports on who sends mail as you.",
@@ -1964,8 +1973,9 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
                 if _rua_record:
                     _rua_row["record"] = _rua_record
                     _rua_row["_dmarc_edit"] = {"set": {"rua": f"mailto:{_rua_addr}"}}
-                    _rua_row["host_note"] = (f"Replace {_rua_addr} with the mailbox or report "
-                                             f"service that should receive the reports.")
+                    _rua_row["host_note"] = (f"Replace {plan_records.RUA_PLACEHOLDER} with the "
+                                             f"mailbox or report service that should receive "
+                                             f"the reports.")
                 items.append(_rua_row)
                 break
 
@@ -2354,6 +2364,10 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
         # No item. BIMI is optional branding, so "you have not adopted an
         # optional feature" is not a security recommendation, and it competed
         # for roadmap space with findings the domain can act on.
+        pass
+    elif bimi.get("declined"):
+        # A declination record says the domain wants no logo shown. That is
+        # a choice, not a BIMI setup to review.
         pass
     elif bimi.get("status") != "pass":
         action = _roadmap_fix_text(bimi) or "Review your BIMI configuration"
@@ -3156,6 +3170,16 @@ def build_subdomain_audit(
         summary_lines.append(
             f"{_n} existing subdomain{'s' if _n != 1 else ''} exposed due to policy gaps"
         )
+    # A wildcard record answers every name, so the probed names exist only
+    # because of it. They are real to a receiver (sp= applies, not np=), but
+    # they were not discovered, and the count above says nothing about which
+    # subdomains are in use.
+    wildcard = bool(raw.get("wildcard"))
+    if wildcard:
+        summary_lines.append(
+            "This domain answers every name with an address (a wildcard record), "
+            "so each probed name exists to a receiver whether or not it is in use"
+        )
 
     # Build the "killer insight" callout
     callout = None
@@ -3187,6 +3211,7 @@ def build_subdomain_audit(
         "summary_lines": summary_lines,
         "callout": callout,
         "total_probed": len(subdomains),
+        "wildcard": wildcard,
     }
 
 
@@ -5905,7 +5930,7 @@ def _dmarc_end_state(tags: Dict[str, str], domain: str = "", no_mail: bool = Fal
     #    A domain that sends no mail has nothing to report on; its card
     #    calls rua optional, so the end state does not add one.
     if not rec.get("rua") and not no_mail:
-        rec["rua"] = f"mailto:dmarc-reports@{domain}" if domain else "mailto:dmarc-reports@example.com"
+        rec["rua"] = plan_records.rua_placeholder(domain or "example.com")
         changes.append({
             "tag": "rua", "action": "added", "value": rec["rua"],
             "reason": "Aggregate reporting address. Replace with your actual address.",
@@ -5922,8 +5947,13 @@ def _dmarc_end_state(tags: Dict[str, str], domain: str = "", no_mail: bool = Fal
                 "old": cur_fo if cur_fo else "(not set)", "value": "1",
                 "reason": "Reports when either SPF or DKIM fails, not just when both do.",
             })
-    else:
-        rec.pop("fo", None)
+    elif "fo" in rec:
+        # fo only shapes failure reports, which need ruf=. The tag goes, and
+        # the change list says so rather than dropping it silently.
+        changes.append({
+            "tag": "fo", "action": "removed", "old": rec.pop("fo"), "value": None,
+            "reason": "Has no effect without a ruf= address (RFC 9989 section 4.7).",
+        })
 
     # 6. Tags RFC 9989 retired.
     _dep_reasons = {
@@ -5976,7 +6006,7 @@ def _build_migration_path(tags: Dict[str, str], policy: str, health_status: str,
         if part_key in tags:
             current_parts.append(f"{part_key}={tags[part_key]}")
 
-    rua_placeholder = rua if rua else f"mailto:dmarc-reports@{domain}"
+    rua_placeholder = rua if rua else plan_records.rua_placeholder(domain or "example.com")
 
     # Every step starts from the record as it stands and changes only the tags
     # the step is about. Rebuilding each record from p, t and rua dropped sp,
@@ -6189,7 +6219,7 @@ def _build_record_builder(
         safe_domain = domain
         # No fo=1 here: RFC 9989 section 4.7 requires a ruf= tag for fo to
         # have any effect, and this starter record does not add one.
-        rec = f"v=DMARC1; p=none; rua=mailto:dmarc-reports@{safe_domain}"
+        rec = f"v=DMARC1; p=none; rua={plan_records.rua_placeholder(safe_domain)}"
         return {
             "mode": "first_record",
             "current_record": None,
@@ -6198,7 +6228,7 @@ def _build_record_builder(
                 "tag": "p", "action": "added", "value": "none",
                 "reason": "Start with monitoring to review aggregate reports before enforcing.",
             }, {
-                "tag": "rua", "action": "added", "value": f"mailto:dmarc-reports@{safe_domain}",
+                "tag": "rua", "action": "added", "value": plan_records.rua_placeholder(safe_domain),
                 "reason": "Aggregate reporting address. Replace with your actual address.",
             }],
             "deploy": _deploy_instructions(domain, record),
@@ -6888,14 +6918,14 @@ def _build_spf_deep_analysis(raw: Dict) -> Optional[Dict]:
             cidr = mech["value"].split("/")[-1]
             try:
                 prefix = int(cidr)
-                if mech["type"] == "ip4" and prefix < 16:
+                if mech["type"] == "ip4" and is_broad_range("ip4", prefix):
                     hosts = 2 ** (32 - prefix)
                     misconfigs.append({
                         "level": "warning",
                         "title": f"Broad IP range: {mech['value']}",
                         "text": f"This range authorizes {hosts:,} addresses. Verify this is intentional.",
                     })
-                elif mech["type"] == "ip6" and prefix < 48:
+                elif mech["type"] == "ip6" and is_broad_range("ip6", prefix):
                     misconfigs.append({
                         "level": "warning",
                         "title": f"Broad IPv6 range: {mech['value']}",
@@ -8651,6 +8681,41 @@ def transform_bimi(raw: Dict, domain: str, has_mx: bool = True, non_mail: bool =
 
     logo_url = raw.get("logo_url")
     vmc_url = raw.get("vmc_url")
+
+    # A record with no logo and no certificate is a declination: the BIMI
+    # draft's "v=BIMI1; l=; a=;" says this domain publishes no brand
+    # indicator. proton.me publishes one (through a CNAME to protonmail.ch)
+    # and the card graded it a green "Record found", which protocol coverage
+    # then counted as BIMI configured. Grey like an optional protocol not set
+    # up. A record with real errors (two records, a bad version) still goes
+    # down the normal path and fails.
+    if (record and not logo_url and not vmc_url and status != "fail"
+            and records_found <= 1):
+        return {
+            "name": "BIMI",
+            "status": "absent",
+            "pill_label": "Declined",
+            "verdict": "Declines BIMI at the default selector",
+            "record": record,
+            "records_found": records_found,
+            "configured": False,
+            "declined": True,
+            "explanation": (
+                f"The record at <strong>default._bimi.{_e(domain)}</strong> publishes no logo "
+                "and no certificate. That is a BIMI declination: the domain states that it "
+                "does not want a brand logo shown. BIMI is a brand recognition feature, not "
+                "a security protocol, so nothing here needs fixing."
+            ),
+            "details": [
+                {"type": "info", "text": "No logo (l=) and no certificate (a=): a declination record"},
+                {"type": "info", "text": "Receivers show no brand logo for this domain"},
+            ],
+            "fix": None,
+            "fix_records": None,
+            "ttl_info": format_ttl(raw.get("ttl")),
+            "deliverability": None,
+        }
+
     if vmc_url:
         verdict = "Certificate referenced (VMC or CMC)"
     elif logo_url:
@@ -10336,10 +10401,31 @@ def _detect_providers(raw_results: Dict) -> Dict[str, Dict]:
     return detected
 
 
+def _feature_state(card_status: str) -> str:
+    """Scorecard state for one protocol card.
+
+    A warn card is published and working but weak (MTA-STS in testing mode,
+    a TLS-RPT record with a problem). It used to read "no", so dns-audit.com,
+    which publishes an MTA-STS policy in testing mode, was told the feature
+    was not enabled. Only a missing record is "no"; a broken one is
+    "broken".
+    """
+    if card_status == "pass":
+        return "yes"
+    if card_status == "warn":
+        return "partial"
+    if card_status == "fail":
+        return "broken"
+    if card_status == "absent":
+        return "no"
+    return "unknown"
+
+
 def _check_domain_features(raw_results: Dict, checks: List[Dict]) -> Dict[str, str]:
     """Check which security features the domain has enabled.
 
-    Returns feature_id -> "yes" | "no" | "unknown".
+    Returns feature_id -> "yes" | "partial" | "broken" | "no" | "unknown"
+    (or "n/a").
     """
     result = {}
     check_map = {(c.get("name") or "").upper(): c for c in checks}
@@ -10378,42 +10464,22 @@ def _check_domain_features(raw_results: Dict, checks: List[Dict]) -> Dict[str, s
     # MTA-STS
     mta_sts_check = check_map.get("MTA-STS", {})
     mta_sts_status = mta_sts_check.get("status", "")
-    if mta_sts_status == "pass":
-        result["mta_sts"] = "yes"
-    elif mta_sts_status in ("fail", "warn", "absent"):
-        result["mta_sts"] = "no"
-    else:
-        result["mta_sts"] = "unknown"
+    result["mta_sts"] = _feature_state(mta_sts_status)
 
     # TLS-RPT
     tls_rpt_check = check_map.get("TLS-RPT", {})
     tls_rpt_status = tls_rpt_check.get("status", "")
-    if tls_rpt_status == "pass":
-        result["tls_rpt"] = "yes"
-    elif tls_rpt_status in ("fail", "warn", "absent"):
-        result["tls_rpt"] = "no"
-    else:
-        result["tls_rpt"] = "unknown"
+    result["tls_rpt"] = _feature_state(tls_rpt_status)
 
     # DANE
     dane_check = check_map.get("DANE", {})
     dane_status = dane_check.get("status", "")
-    if dane_status == "pass":
-        result["dane"] = "yes"
-    elif dane_status in ("fail", "warn", "absent"):
-        result["dane"] = "no"
-    else:
-        result["dane"] = "unknown"
+    result["dane"] = _feature_state(dane_status)
 
     # BIMI
     bimi_check = check_map.get("BIMI", {})
     bimi_status = bimi_check.get("status", "")
-    if bimi_status == "pass":
-        result["bimi"] = "yes"
-    elif bimi_status in ("fail", "warn", "absent"):
-        result["bimi"] = "no"
-    else:
-        result["bimi"] = "unknown"
+    result["bimi"] = _feature_state(bimi_status)
 
     return result
 

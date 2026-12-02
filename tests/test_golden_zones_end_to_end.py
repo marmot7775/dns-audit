@@ -57,9 +57,9 @@ BIMI_LOGO = (
     'width="96" height="96" viewBox="0 0 96 96">'
     '<title>Wellrun</title><rect width="96" height="96" fill="#123456"/></svg>'
 )
-# Dates relative to today: a fixed not_after expired on 2026-12-01 and turned
-# this fixture's one active certificate into zero, failing CI on every PR.
-_NOW = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
+# Dated from today: a fixed not_after of 2026-12-01 turned the one active
+# cert into an expired one on that date and broke the golden verdict.
+_NOW = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
 CT_CERTS = [{
     "issuer_name": "C=US, O=Let's Encrypt, CN=R11",
     "common_name": "wellrun.test",
