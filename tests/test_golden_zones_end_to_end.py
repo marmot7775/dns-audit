@@ -20,10 +20,10 @@ and 43 were all exactly that, and all three would have failed this file.
 
 The whole module runs offline in well under a second per audit.
 """
-import datetime as _dt
 import base64
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -57,15 +57,15 @@ BIMI_LOGO = (
     'width="96" height="96" viewBox="0 0 96 96">'
     '<title>Wellrun</title><rect width="96" height="96" fill="#123456"/></svg>'
 )
-# Dates relative to today, so the fixture cert stays active. A fixed
-# not_after of 2026-12-01 turned this test red the day it passed.
-_NOW = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None, microsecond=0)
+# Dated from today: a fixed not_after of 2026-12-01 turned the one active
+# cert into an expired one on that date and broke the golden verdict.
+_NOW = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
 CT_CERTS = [{
     "issuer_name": "C=US, O=Let's Encrypt, CN=R11",
     "common_name": "wellrun.test",
     "name_value": "wellrun.test\nwww.wellrun.test",
-    "not_before": (_NOW - _dt.timedelta(days=60)).isoformat(),
-    "not_after": (_NOW + _dt.timedelta(days=90)).isoformat(),
+    "not_before": (_NOW - timedelta(days=30)).isoformat(),
+    "not_after": (_NOW + timedelta(days=60)).isoformat(),
     "id": 1,
 }]
 

@@ -45,6 +45,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from conftest import FakeZone
+from result_transformer import PILL_NOT_APPLICABLE  # noqa: E402
 
 DOMAIN = "google.com"
 
@@ -209,7 +210,10 @@ def test_google_com_drops_out_of_the_pass_warn_fail_tallies(google_result):
         [c for c in checks
          if c["name"] in ("DMARC", "SPF", "DKIM", "MTA-STS", "TLS-RPT",
                           "DANE", "DNSSEC", "BIMI", "CAA")
-         and c["status"] != "unavailable"]
+         and c["status"] != "unavailable"
+         # A card that does not apply is left out of coverage too
+         # (test_coverage_skips_checks_that_do_not_apply).
+         and c.get("pill_label") != PILL_NOT_APPLICABLE]
     )
 
 

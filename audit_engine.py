@@ -131,7 +131,7 @@ def _is_private_ip(ip_str: str) -> bool:
 
 from checks_extra import check_mta_sts, check_tls_rpt, check_bimi
 from mx_check import check_mx
-from spf_recursive import (SPF_LOOKUP_LIMIT, count_spf_lookups, open_authorizations,
+from spf_recursive import (SPF_LOOKUP_LIMIT, is_broad_range, count_spf_lookups, open_authorizations,
                            repair_spf_missing_spaces, terms_after_all)
 from sendermap.model import Claim, Kind, Need, Role, SenderMap, Service, State, Tier
 from sendermap.setup import WORDS as SETUP_WORDS
@@ -1457,8 +1457,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                     "processing to messages, which leaves the domain as "
                     "exposed as having no DMARC record at all.",
                     "Add a policy tag. Start with p=none for "
-                    "monitoring, and add rua=mailto:dmarc-reports@"
-                    f"{domain} to receive aggregate reports.",
+                    "monitoring, and add rua=mailto: with the address that "
+                    "should receive aggregate reports.",
                 )
             else:
                 _add_issue(
@@ -1715,8 +1715,9 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
             severity,
             "No aggregate reporting (rua) configured",
             plain,
-            f"Add rua=mailto:dmarc-reports@{domain}, or use a DMARC reporting "
-            "service like dmarcian, EasyDMARC, or Valimail for readable dashboards.",
+            "Add rua=mailto: with the address that should receive the reports, "
+            "or use a DMARC reporting service like dmarcian, EasyDMARC, or Valimail "
+            "for readable dashboards.",
             business_risk_key="DMARC_NO_RUA",
         )
 
@@ -2669,7 +2670,7 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
                         prefix = net.prefixlen
                         # /0 is reported with +all below; a term after all
                         # authorizes nothing.
-                        if 0 < prefix <= 16 and not after_all and qualifier in ("", "+"):
+                        if is_broad_range("ip4", prefix) and not after_all and qualifier in ("", "+"):
                             _add_issue(
                                 "warning",
                                 f"Overly broad SPF range: ip4:{mech_value} (/{prefix} = {net.num_addresses:,} addresses)",
@@ -2693,7 +2694,7 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
                     if "/" in mech_value:
                         net = ipaddress.IPv6Network(mech_value, strict=False)
                         prefix = net.prefixlen
-                        if 0 < prefix <= 48 and not after_all and qualifier in ("", "+"):
+                        if is_broad_range("ip6", prefix) and not after_all and qualifier in ("", "+"):
                             _add_issue(
                                 "warning",
                                 f"Overly broad SPF range: ip6:{mech_value} (/{prefix})",
@@ -4993,10 +4994,10 @@ _shared_executor = ThreadPoolExecutor(
 # was fine for one audit at a time, but 8 concurrent audits each probing
 # len(_SUBDOMAIN_PREFIXES) subdomains queues far more than 20 workers can hold,
 # so the tail waits out its own timeout budget before a probe ever runs.
-# len(_SUBDOMAIN_PREFIXES) (20, defined below). It was 44 while the vendor
-# CNAME wave (23 labels and a canary) ran here too; Sendermap asks those
-# labels itself, on its own pool.
-_PROBE_WIDTH = 20
+# len(_SUBDOMAIN_PREFIXES) (20, defined below) plus one wildcard canary
+# (_probe_wildcard). It was 44 while the vendor CNAME wave (23 labels and a
+# canary) ran here too; Sendermap asks those labels itself, on its own pool.
+_PROBE_WIDTH = 21
 _probe_executor = ThreadPoolExecutor(
     max_workers=max(20, _MAX_CONCURRENT_AUDITS * _PROBE_WIDTH),
     thread_name_prefix="probe",
@@ -5056,6 +5057,34 @@ _SUBDOMAIN_TIMEOUT = 2.0  # seconds per DNS query
 _SUBDOMAIN_BATCH_TIMEOUT = CHECK_TIMEOUT - 3
 
 
+def _has_answer(resolver, name: str, rdtypes) -> bool:
+    """True when a query for any of rdtypes returns at least one record.
+
+    NXDOMAIN, NOERROR with no data, and a failed lookup are all False.
+    """
+    for rdtype in rdtypes:
+        try:
+            answer = resolver.resolve(name, rdtype)
+        except dns.exception.DNSException:
+            continue
+        if answer is not None and getattr(answer, "rrset", None):
+            return True
+    return False
+
+
+def _probe_wildcard(domain: str) -> bool:
+    """True when a label nobody would publish still gets an address back.
+
+    A wildcard record makes every probed name answer, so each one really
+    does exist to a receiver and takes sp=, not np=. The section says so
+    rather than presenting twenty guessed names as discovered.
+    """
+    import secrets
+    canary = f"dns-audit-{secrets.token_hex(6)}.{domain}"
+    resolver = _get_resolver(timeout=_SUBDOMAIN_TIMEOUT)
+    return _has_answer(resolver, canary, ("A", "AAAA"))
+
+
 def _probe_subdomain(subdomain: str) -> Dict[str, Any]:
     """Probe a single subdomain for DNS existence, DMARC, SPF, and MX records.
 
@@ -5075,14 +5104,17 @@ def _probe_subdomain(subdomain: str) -> Dict[str, Any]:
     }
     resolver = _get_resolver(timeout=_SUBDOMAIN_TIMEOUT)
 
-    # Check existence (A / AAAA / CNAME)
-    for rdtype in ("A", "AAAA", "CNAME"):
-        try:
-            resolver.resolve(subdomain, rdtype, raise_on_no_answer=False)
-            result["exists"] = True
-            break
-        except dns.exception.DNSException:
-            continue
+    # Check existence (A / AAAA / CNAME). Only an answer that carries
+    # records counts. A NOERROR reply with no data is not existence: zones
+    # signed with compact denial (RFC 9824, Cloudflare's default) answer
+    # every name that does not exist with NOERROR, no data and an NSEC
+    # bitmap holding NXNAME, never NXDOMAIN. This loop used to pass
+    # raise_on_no_answer=False and count any reply, so on dns-audit.com and
+    # example.com all twenty probed names showed as existing and took the
+    # sp= policy where np= applies. RFC 9091 section 2.7, carried into RFC
+    # 9989, calls a name with no A, AAAA or MX data non-existent.
+    if _has_answer(resolver, subdomain, ("A", "AAAA", "CNAME")):
+        result["exists"] = True
 
     # MX records
     try:
@@ -5212,6 +5244,7 @@ def _audit_subdomains(domain: str) -> Dict[str, Any]:
     for sub in subdomains:
         future = _probe_executor.submit(_probe_subdomain, sub)
         futures[future] = sub
+    wildcard_future = _probe_executor.submit(_probe_wildcard, domain)
 
     results = []
     try:
@@ -5230,9 +5263,15 @@ def _audit_subdomains(domain: str) -> Dict[str, Any]:
             domain, _SUBDOMAIN_BATCH_TIMEOUT, len(results), len(futures),
         )
 
+    try:
+        wildcard = bool(wildcard_future.result(timeout=_SUBDOMAIN_TIMEOUT + 1))
+    except Exception:
+        wildcard = False
+
     return {
         "domain": domain,
         "probes": results,
+        "wildcard": wildcard,
     }
 
 
@@ -5437,6 +5476,43 @@ def _receiving_only(v: Dict) -> bool:
     receiving; no outbound signal (a DKIM selector, a return path or tracking
     CNAME, an SPF include or network) shows it sends as the domain."""
     return v.get("detected_via") == "inbound"
+
+
+def _signals_at(v: Dict, domain: str) -> List[Dict]:
+    """The vendor's signals found at the domain itself, not at a subdomain.
+    A signal's where is the mail domain its record serves (a DKIM key at
+    google._domainkey.events.example.org serves events.example.org)."""
+    apex = domain.lower().rstrip(".")
+    return [sig for sig in v.get("signals") or []
+            if (sig.get("where") or "").lower().rstrip(".") == apex]
+
+
+def _seen_only_below(v: Dict, domain: str) -> bool:
+    """Whether every record that put this vendor in the panel serves a
+    subdomain. Its sending, if any, uses that subdomain's SPF record, so the
+    apex record owes it nothing: wordpress.org shows Google Workspace only at
+    events.wordpress.org (MX, SPF and DKIM there) and was told to add
+    include:_spf.google.com to its own record. A row with no signals says
+    nothing either way and is left alone."""
+    return bool(v.get("signals")) and not _signals_at(v, domain)
+
+
+# Sources that show a vendor signs mail as the domain without showing whose
+# address goes in the envelope sender, the address SPF checks.
+_SIGNING_SOURCES = {"DKIM", "DKIM CNAME"}
+
+
+def _signs_only(v: Dict, domain: str) -> bool:
+    """Whether a DKIM key is the vendor's only outbound record at the domain
+    and the domain does not receive there. A key proves the vendor signs as
+    the domain, not that it sends with the domain as the envelope sender;
+    most sending services use a bounce domain of their own, which SPF checks
+    instead. python.org publishes a Mailjet key and nothing else for Mailjet
+    and was told to add include:spf.mailjet.com. A mailbox provider that
+    receives at the MX and signs with its key sends people's mail from their
+    own addresses, so it keeps the plain include."""
+    sources = {sig.get("source") for sig in _signals_at(v, domain)}
+    return bool(sources) and sources <= _SIGNING_SOURCES | {None}
 
 
 def _spf_signal_at(v: Dict, domain: str) -> bool:
@@ -6405,12 +6481,16 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         matched_vendors = []
         receiving_only_vendors: List[str] = []
         receiving_only_includes: List[str] = []
+        signing_only_vendors: List[str] = []
+        signing_only_includes: List[str] = []
         for v in vendors:
             # A reporting service (found only as a DMARC or TLS-RPT report
             # address) receives reports, and a verification token alone is an
             # account with nothing set up to send: neither sends as the domain.
             # A bounce or tracking CNAME alone puts the sending on a subdomain.
             if not _needs_apex_spf_include(v):
+                continue
+            if _seen_only_below(v, domain):
                 continue
             # The map already found the vendor in this record: an include,
             # a range it owns inside a flattened record, or a pass for one
@@ -6427,6 +6507,10 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                     receiving_only_vendors.append(v["name"])
                     receiving_only_includes.append(spf_inc)
                     continue
+                if _signs_only(v, domain):
+                    signing_only_vendors.append(v["name"])
+                    signing_only_includes.append(spf_inc)
+                    continue
                 missing_includes.append(spf_inc)
                 matched_vendors.append(v["name"])
         managed_by = _spf_managed_by(current_spf) if missing_includes else None
@@ -6442,6 +6526,22 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                 f"{'its include' if _one else 'their includes'} ({_e(' '.join(receiving_only_includes))}) "
                 f"{'belongs' if _one else 'belong'} in your SPF record."
             )
+        # Vendors seen only by a DKIM key: they sign as the domain, but
+        # nothing shows they put the domain in the envelope sender.
+        if signing_only_vendors and not (managed_by or _spf_managed_by(current_spf)):
+            _one = len(signing_only_vendors) == 1
+            signing_note = (
+                f"<strong>Signing your mail:</strong> {_e(', '.join(signing_only_vendors))}. "
+                f"A DKIM key shows {'this service signs' if _one else 'these services sign'} "
+                f"as your domain, not that {'it sends' if _one else 'they send'} with your domain "
+                f"as the envelope sender, the address SPF checks. "
+                + (f"If it does, its include ({_e(signing_only_includes[0])}) belongs in your SPF record."
+                   if _one else
+                   f"Any that does needs its include in your SPF record: "
+                   f"{_e(' '.join(signing_only_includes))}.")
+            )
+            receiving_note = (receiving_note + "<br><br>" + signing_note
+                              if receiving_note else signing_note)
         if managed_by:
             for check in checks:
                 if check.get("name") != "SPF":
@@ -6777,7 +6877,16 @@ def _receiving_only_spf_line(name: str, where: str) -> str:
             f"include belongs in your SPF record at {where}.")
 
 
-def _setup_missing(service: Service, receiving_only: bool = False) -> List[str]:
+def _signing_only_spf_line(name: str, where: str) -> str:
+    """What a vendor seen only by a DKIM key is told about SPF: the key shows
+    it signs as the domain, not whose address is in the envelope sender."""
+    return (f"{name} signs your mail with a DKIM key. If it also sends with "
+            f"your domain as the envelope sender, its include belongs in your "
+            f"SPF record at {where}.")
+
+
+def _setup_missing(service: Service, receiving_only: bool = False,
+                   signing_only: bool = False) -> List[str]:
     """The records a service's documented setup requires that the map shows
     missing, each with what was asked. An optional record the domain does
     not publish is a choice, not a gap, and an item the map could not check
@@ -6793,6 +6902,9 @@ def _setup_missing(service: Service, receiving_only: bool = False) -> List[str]:
                 continue
             if receiving_only and item.record == "spf":
                 missing.append(_receiving_only_spf_line(service.name, setup.where))
+                continue
+            if signing_only and item.record == "spf":
+                missing.append(_signing_only_spf_line(service.name, setup.where))
                 continue
             word = SETUP_WORDS.get(item.record, item.record)
             line = f"No {word} for {service.name} at {setup.where}"
@@ -6834,6 +6946,10 @@ def _format_vendors(sender_map: Optional[SenderMap]) -> List[Dict]:
         else:
             role = "sender"
         detected_via = " + ".join(s for s in _SIDES if s in sides)
+        apex = sender_map.domain.lower().rstrip(".")
+        at_apex = {_KIND_SOURCE.get(c.kind, (c.kind.value, None))[0] for c in claims
+                   if (c.where or "").lower().rstrip(".") == apex}
+        signing_only = bool(at_apex) and at_apex <= _SIGNING_SOURCES
         vendors.append({
             "name": service.name,
             "category": service.category,
@@ -6842,7 +6958,8 @@ def _format_vendors(sender_map: Optional[SenderMap]) -> List[Dict]:
             "sources": sources,
             "signals": [_claim_signal(c) for c in claims],
             "role": role,
-            "missing": (_setup_missing(service, receiving_only=sides == {"inbound"})
+            "missing": (_setup_missing(service, receiving_only=sides == {"inbound"},
+                                       signing_only=signing_only)
                         if role == "sender" else []),
         })
     # Strongest tier first; reporting services last.
