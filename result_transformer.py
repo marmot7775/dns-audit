@@ -1348,8 +1348,14 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
     # either way.
     if dkim_unconfirmed and not is_no_mail:
         deliverability_summary += (
+            # The search stopped early (out of time, or its lookups went
+            # unanswered or failed): the reason is the search, not enumeration.
+            " The DKIM selector search did not finish, so DKIM could not be confirmed. "
+            if check_map.get("DKIM", {}).get("discovery") == "incomplete" else
             " DKIM could not be confirmed by probing, since a selector cannot be "
-            "enumerated from DNS. Re-run the audit at dns-audit.com with the selector "
+            "enumerated from DNS. "
+        ) + (
+            "Re-run the audit at dns-audit.com with the selector "
             "entered, or read the s= value from a message this domain sent, to settle it."
         )
 
@@ -2732,6 +2738,11 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
     not_run = [n for n in _ROADMAP_PROTOCOLS if n not in check_map]
 
     _unconfirmed_note = (
+        # The DKIM search stopped early (out of time, or its lookups went
+        # unanswered or failed): the reason is the search, not enumeration.
+        " The DKIM selector search did not finish, so nothing here says whether "
+        "DKIM is configured."
+    ) if unconfirmed and check_map.get("DKIM", {}).get("discovery") == "incomplete" else (
         f" {_join_names(unconfirmed)} could not be confirmed by probing, since a "
         "selector cannot be enumerated from DNS, so nothing here says whether it "
         "is configured."
@@ -7494,16 +7505,30 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
         discovery_truncated = bool(raw.get("timed_out"))
         # The sweep stopped because the domain's nameservers stopped
         # answering, not because the clock ran out.
-        queries_dropped = raw.get("stopped_reason") == "queries_dropped"
+        # Or because they answered the lookups with an error (SERVFAIL):
+        # nothing was learned from those either.
+        queries_failed = raw.get("stopped_reason") == "queries_failed"
+        queries_dropped = queries_failed or raw.get("stopped_reason") == "queries_dropped"
+        # A wildcard that answers every selector name with a key: the sweep
+        # was not run, so "looked up 0 names and found no key" is not what
+        # happened.
+        _wildcard = bool(raw.get("wildcard_detected")) and not discovery_truncated
         _unanswered = raw.get("unanswered_count", 0)
         _unknown_details = [
             {
                 "type": "warning" if discovery_truncated else "info",
                 "text": (
                     f"Selector discovery did not finish: {_unanswered} lookup"
+                    f"{'' if _unanswered == 1 else 's'} came back as an error from the "
+                    f"domain's nameservers, and {tested} got an answer"
+                ) if queries_failed else (
+                    f"Selector discovery did not finish: {_unanswered} lookup"
                     f"{'' if _unanswered == 1 else 's'} got no answer from the "
                     f"domain's nameservers, and {_sel_count} did"
                 ) if queries_dropped else (
+                    "Selector names were not looked up, because a wildcard record "
+                    "would answer every one of them"
+                ) if _wildcard else (
                     f"Selector discovery did not finish: checked {_sel_count} "
                     "before running out of time"
                 ) if discovery_truncated else (
@@ -7518,6 +7543,10 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
             _unknown_details.append(_issue_to_detail(issue))
         if discovery_truncated:
             _why_stopped = (
+                "This domain's nameservers answered selector lookups with an error "
+                "(SERVFAIL), which tells the audit nothing about the names it asked "
+                "for, so the audit stopped probing"
+            ) if queries_failed else (
                 "This domain's nameservers stopped answering selector lookups, "
                 "which some servers do when many arrive at once, so the audit "
                 "stopped probing"
@@ -7543,6 +7572,10 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
                 "This audit looked up the selector you supplied and found no public "
                 "key at it. "
             ) if _user_supplied else (
+                "This audit did not look up selector names: a wildcard DNS record on "
+                "this domain answers every name under _domainkey with a key, so a "
+                "guessed name that answers proves nothing. "
+            ) if _wildcard else (
                 f"This audit looked up {tested} common selector "
                 f"name{'' if tested == 1 else 's'} and found no public key at "
                 f"{'it' if tested == 1 else 'any of them'}. "
@@ -7576,6 +7609,11 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
             "fix": None,
             "fix_records": None,
             "unavailable_kind": "not_enumerable",
+            # Why the probe settled nothing, when it is not simply that the
+            # names it tried hold no key: "incomplete" (out of time, or the
+            # lookups went unanswered or failed) or "wildcard".
+            "discovery": ("incomplete" if discovery_truncated
+                          else "wildcard" if _wildcard else None),
             "deliverability": None,
         }
 

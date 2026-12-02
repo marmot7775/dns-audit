@@ -7242,7 +7242,7 @@ def _build_resilience_analysis(
         dkim_status = "inconclusive"
         dkim_note = (
             "DKIM selector lookups went unanswered by this domain's nameservers. "
-            if raw_dkim.get("stopped_reason") == "queries_dropped"
+            if raw_dkim.get("stopped_reason") in ("queries_dropped", "queries_failed")
             else "DKIM check timed out before completing. "
         ) + "DKIM may be configured with custom selectors. Cannot determine status."
     elif found_selectors:

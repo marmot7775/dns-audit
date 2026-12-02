@@ -331,27 +331,32 @@ def smart_dkim_check(domain: str, spf_record: Optional[str] = None,
             fallback_selectors.append(s)
 
     # Wildcard detection: query a random nonsense selector. If it returns
-    # a TXT record, the domain has wildcard DNS and DKIM discovery is unreliable.
+    # a key record, every selector name appears to hold a key and discovery
+    # cannot tell a real one from the wildcard. A wildcard that answers with
+    # anything else (a catch-all "v=spf1 -all" is a common hardening record)
+    # hides nothing: the probes below take only key records, so the sweep
+    # runs and the wildcard's answer is passed over at every name.
     import uuid
     _canary = f"_dkimwildcardtest{uuid.uuid4().hex[:8]}._domainkey.{domain}"
     try:
         # Uncached: the canary name is random per call, so caching it can
         # only evict a real answer to store one that will never be read.
         _canary_answers = get_uncached_resolver(3).resolve(_canary, 'TXT')
-        # Got a response for a random selector -- wildcard DNS detected
-        result['wildcard_detected'] = True
-        result['found_selectors'] = []
-        result['status'] = 'warning'
-        result['issues'] = result.get('issues', [])
-        result['issues'].append({
-            'severity': 'warning',
-            'issue': 'Wildcard DNS detected',
-            'plain_english': (
-                'This domain has wildcard DNS records that respond to any subdomain query. '
-                'DKIM selector discovery is not possible because every selector appears to exist.'
-            ),
-        })
-        return result
+        if dkim_key_records(_txt_values(_canary_answers)):
+            result['wildcard_detected'] = True
+            result['found_selectors'] = []
+            result['status'] = 'warning'
+            result['issues'] = result.get('issues', [])
+            result['issues'].append({
+                'severity': 'warning',
+                'issue': 'Wildcard DNS detected',
+                'plain_english': (
+                    'This domain has a wildcard DNS record that answers any selector name with a '
+                    'DKIM key. DKIM selector discovery is not possible because every selector '
+                    'appears to exist.'
+                ),
+            })
+            return result
     except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers, dns.exception.DNSException):
         pass  # No wildcard -- proceed normally
 
@@ -440,6 +445,7 @@ def smart_dkim_check(domain: str, spf_record: Optional[str] = None,
     answered = set()
     timed_out = False
     unanswered = 0
+    failed = 0
     tested = 0
     deadline = time.monotonic() + DKIM_DISCOVERY_TIMEOUT
 
@@ -450,7 +456,7 @@ def smart_dkim_check(domain: str, spf_record: Optional[str] = None,
     pool = executor or ThreadPoolExecutor(max_workers=15)
 
     def _run_wave(selectors: List[str]) -> None:
-        nonlocal timed_out, tested, unanswered
+        nonlocal timed_out, tested, unanswered, failed
         if not selectors or timed_out:
             return
         remaining = deadline - time.monotonic()
@@ -468,9 +474,10 @@ def smart_dkim_check(domain: str, spf_record: Optional[str] = None,
                 if r is _UNANSWERED:
                     unanswered += 1
                     continue
-                tested += 1
                 if r is _FAILED:
+                    failed += 1
                     continue
+                tested += 1
                 answered.add(futures[future])
                 if r and r.get('dangling'):
                     dangling.append(r)
@@ -493,7 +500,7 @@ def smart_dkim_check(domain: str, spf_record: Optional[str] = None,
                 f.cancel()
 
     def _dropping() -> bool:
-        return unanswered >= DKIM_DROP_THRESHOLD
+        return unanswered + failed >= DKIM_DROP_THRESHOLD
 
     try:
         # The priority wave always runs in full: Sendermap's sweep, with the
@@ -527,7 +534,10 @@ def smart_dkim_check(domain: str, spf_record: Optional[str] = None,
     result['tested_count'] = tested
     result['answered_selectors'] = sorted(answered)
 
-    result['unanswered_count'] = unanswered
+    # Timeouts and failures together: both are lookups that told the sweep
+    # nothing. failed_count is the SERVFAIL (or other resolver error) share.
+    result['unanswered_count'] = unanswered + failed
+    result['failed_count'] = failed
     for r in found:
         if r.get('key_records', 1) > 1:
             result.setdefault('issues', []).append({
@@ -588,6 +598,9 @@ def smart_dkim_check(domain: str, spf_record: Optional[str] = None,
         # what the sweep learned. Same not confirmed card as a sweep that ran
         # out of time, with the reason it stopped.
         result['timed_out'] = True
-        result['stopped_reason'] = 'queries_dropped'
+        # Dropped (timed out) or failed (SERVFAIL). Only a zone that drops
+        # keeps later lookups waiting, which is what the audit reads
+        # queries_dropped for before it draws the sender map.
+        result['stopped_reason'] = 'queries_failed' if failed > unanswered else 'queries_dropped'
 
     return result
