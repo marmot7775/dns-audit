@@ -1060,8 +1060,9 @@ function renderResults(data, selector = '') {
         !signals.includes('null_mx') && !signals.includes('null_spf');
     // Work the Sender Map shows counts as something to change, so the note
     // does not say "No problems found" under a map that says "Needs setup".
+    _renderContactNote(failCount, warnCount, unavailableCount, sendsMail);
     const mapOpen = senderMapOpenParts(data).reduce((n, p) => n + p.count, 0);
-    _renderContactNote(failCount, warnCount + mapOpen, unavailableCount, sendsMail);
+    if (mapOpen && !failCount && !warnCount) _renderContactNote(0, mapOpen, unavailableCount, sendsMail);
 
     document.title = auditTabTitle(counts, data.domain);
 
@@ -5167,6 +5168,7 @@ function _initShareDropdown() {
     if (old) old.remove();
 
     shareBtn.setAttribute('aria-expanded', 'false');
+    shareBtn.setAttribute('aria-controls', 'share-dropdown');
 
     shareBtn.onclick = (e) => {
         e.stopPropagation();

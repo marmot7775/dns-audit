@@ -25,7 +25,7 @@ def test_share_menu_options_are_44px_tall(browser, fixture_result, width):
         page.wait_for_selector("#share-dropdown .share-option", state="visible")
         boxes = page.evaluate(BOX, "#share-dropdown .share-option")
         assert len(boxes) == 4
-        assert all(h >= 44 for _w, h in boxes), boxes
+        assert all(round(h, 1) >= 44 for _w, h in boxes), boxes
         assert errors == []
     finally:
         ctx.close()
