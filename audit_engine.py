@@ -5812,6 +5812,15 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         _notify("MX")
 
     has_mx = bool(raw_results.get("mx", {}).get("records")) or bool(raw_results.get("mx", {}).get("mx_details"))
+    # An MX lookup that did not complete (SERVFAIL, timeout, an error on our
+    # side) is not "no MX records". The cards that grade a domain without MX
+    # differently (SPF "No mail", MTA-STS and TLS-RPT "Does not apply") grade
+    # this one as a mail domain, so nothing is concluded from the unknown.
+    _mx_read = raw_results.get("mx")
+    mx_unread = needs_mx and (
+        _mx_read is None or _mx_read.get("status") == "unavailable"
+        or bool(_mx_read.get("timed_out")))
+    has_mx = has_mx or mx_unread
 
     # --- 3. SPF ---
     spf_record = None
@@ -6732,7 +6741,8 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
 
     # --- Authentication Resilience Analysis ---
     try:
-        resilience_result = _build_resilience_analysis(raw_results, checks, has_mx, is_defensive, tree_walk=tree_walk_result)
+        resilience_result = _build_resilience_analysis(raw_results, checks, has_mx or mx_unread,
+                                                       is_defensive, tree_walk=tree_walk_result)
     except Exception:
         log.debug("Resilience analysis failed", exc_info=True)
         resilience_result = None
