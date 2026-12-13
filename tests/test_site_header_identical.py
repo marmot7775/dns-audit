@@ -22,7 +22,7 @@ from static_pages import EXPECTED_PAGES, PAGES, STATIC
 HEADER_RE = re.compile(r'<header class="site-header">.*?</header>', re.DOTALL)
 
 # Doc 50: the Sept 9 wordmark, exactly.
-WORDMARK = ('<a href="/" class="logo"><span class="logo-text">dns<span '
+WORDMARK = ('<a href="https://dns-audit.com/" class="logo"><span class="logo-text">dns<span '
             'class="logo-accent">-audit</span>.com</span></a>')
 
 
