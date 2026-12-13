@@ -1730,21 +1730,38 @@ def _attach_plan_records(items: List[Dict], check_map: Dict[str, Dict], domain: 
             merged = plan_records.spf_merge(_multi)
             if merged:
                 note = (f"Delete the {len(_multi)} v=spf1 records at {domain} and publish this "
-                        "one in their place. It keeps every mechanism they list, and the "
-                        "first record's all.")
+                        "one in their place. It keeps every mechanism they evaluate, and "
+                        "the strictest all among them.")
                 note += (" The services it includes count their own lookups on top of the "
                          "terms in it; the recheck after you publish shows the total.")
                 recs.append(R("replace", "TXT", domain, merged, note=note))
             else:
                 recs.append(R("replace", "TXT", domain, value_from=(
-                    "You: one of the records uses redirect= or exp=, so which one wins is a "
-                    "choice. Publish one v=spf1 record listing every service that sends as you.")))
+                    "You: the records cannot be merged as they stand (one uses redirect= "
+                    "or exp=, authorizes every server, or has a syntax error), so what to "
+                    "keep is a choice. Publish one v=spf1 record listing every service "
+                    "that sends as you.")))
         elif kind == "spf_plus_all" and spf.get("record"):
-            fixed = plan_records.spf_replace_all(spf["record"], "~")
+            # The record offered under "Remove X" must not contain X, and
+            # must not be one this tool fails for the same reason (#338).
+            _open = spf.get("open_terms") or []
+            _nested = [o for o in _open if o.get("via")]
+            fixed = None
+            if not _nested:
+                fixed = plan_records.spf_close(
+                    spf["record"], _open[0].get("term") if _open else None)
+                for _o in _open[1:]:
+                    fixed = fixed and plan_records.spf_close(fixed, _o.get("term"))
             if fixed:
                 recs.append(R("replace", "TXT", domain, fixed, note=(
                     "Before you publish, check every service that sends as you is in the "
                     "record: mail from a server it does not list will fail SPF.")))
+            else:
+                recs.append(R("replace", "TXT", domain, value_from=(
+                    "You: no exact record can be offered, because taking out what opens "
+                    "this one leaves the list of your real senders to decide. Publish a "
+                    "v=spf1 record naming only the services that send as you, ending ~all "
+                    "or -all.")))
         elif kind == "spf_lookups":
             recs.append(R("replace", "TXT", domain, value_from=(
                 "You and your senders. No single record fixes this: remove the include: of "
@@ -1978,7 +1995,10 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
                       "impact": "Receivers return PermError and evaluate neither record. SPF fails for every message."})
 
     # +all in SPF
-    if spf.get("record") and "+all" in (spf.get("record") or ""):
+    # Keyed on the all the engine evaluates (first all only, case folded, a
+    # bare all read as +all), not on the record text: "-all +all" and
+    # "exp=why+all.example" are not open, and "all" and "+ALL" are (#344).
+    if spf.get("record") and plan_records._first_all(spf["record"]) == "+all":
         items.append({"priority": "critical", "protocol": "SPF", "_kind": "spf_plus_all",
                       "action": "Remove +all from your SPF record",
                       "plain_head": "Your approved sender list lets any server on the internet send as you.",
@@ -6809,6 +6829,7 @@ def transform_spf(raw: Dict, has_mx: bool = True) -> Dict:
         "deliverability": _deliverability,
         "open_terms": [{"term": o.get("term"), "domain": o.get("domain"), "via": o.get("via")}
                        for o in _open_terms],
+        "all_mechanism": raw.get("all_mechanism"),
     }
 
 
@@ -6901,8 +6922,12 @@ def _build_spf_deep_analysis(raw: Dict) -> Optional[Dict]:
             domain = stripped.split(":", 1)[1]
             value = domain
             # Provider lookup
+            # On label boundaries, as spf_execution_engine._match_vendor
+            # does: a substring test gave sendgrid.net.attacker.test
+            # SendGrid's badge (#347).
+            _dom = domain.lower().rstrip(".")
             for pattern, name in _SPF_PROVIDER_MAP.items():
-                if pattern in domain.lower():
+                if _dom == pattern or _dom.endswith("." + pattern):
                     provider = name
                     break
             if not provider:

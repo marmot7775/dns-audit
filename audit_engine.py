@@ -2659,7 +2659,9 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
 
             if mech_name_lower == "include":
                 include_count += 0 if after_all else 1
-                if not mech_value:
+                # Once: the colon-with-no-value check above has already
+                # reported this term (#348).
+                if not mech_value and len(result["syntax_errors"]) == _syntax_before:
                     _add_syntax(
                         "Empty include: mechanism (no domain specified)",
                         "An include with no domain is a syntax error, so receivers "
@@ -5412,7 +5414,9 @@ def _build_suggested_spf(current_spf: str, missing_includes: List[str],
     """
     current = (current_spf or "").strip()
     if not current:
-        return " ".join(["v=spf1"] + list(missing_includes) + [all_mechanism or "-all"])
+        # ~all, the same default the plan's record uses (plan_records.py),
+        # so the card and the plan offer one record for a domain with none.
+        return " ".join(["v=spf1"] + list(missing_includes) + [all_mechanism or "~all"])
 
     terms = _spf_terms(current)
     if not terms:
@@ -6653,11 +6657,37 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                 elif not count_unknown:
                     # Build suggested record from the operator's own terms, so
                     # ip4, a, mx and exists survive alongside the new includes.
-                    suggested = _build_suggested_spf(
+                    #
+                    # Not from a record that is itself broken or open (#341):
+                    # two records or an unreadable one leave current_spf
+                    # empty, and the suggestion dropped every published term;
+                    # +all and syntax errors were carried into the suggestion.
+                    # The plan's row fixes that record first.
+                    _unsafe_base = bool(
+                        raw_spf.get("multiple_records") or raw_spf.get("malformed_record")
+                        or raw_spf.get("repaired_record") or raw_spf.get("syntax_errors")
+                        or raw_spf.get("open_terms")
+                        or raw_spf.get("all_mechanism") == "+all"
+                        or any(i.get("severity") == "error"
+                               for i in raw_spf.get("issues") or []))
+                    # The vendor's include is there with a ?, ~ or - qualifier.
+                    # A second copy after it never takes effect: the first
+                    # matching mechanism decides (RFC 7208 section 4.6.2).
+                    _qualified = [t for t in _spf_terms(current_spf)
+                                  if t[:1] in "?~-" and t[1:].lower() in
+                                  {m.lower() for m in missing_includes}]
+                    suggested = None if (_unsafe_base or _qualified) else _build_suggested_spf(
                         current_spf,
                         missing_includes,
                         raw_spf.get("all_mechanism"),
                     )
+                    if _qualified and not _unsafe_base:
+                        vendor_hint += (
+                            f"<br><br>The record lists {_e(' '.join(_qualified))}, which does "
+                            f"not authorize that service: only an include with no qualifier "
+                            f"(or +) gives its servers an SPF pass. Remove the "
+                            f"{_e(_qualified[0][:1])} in front of it."
+                        )
                     redirect_target = next(
                         (t.split("=", 1)[1] for t in _spf_terms(current_spf)
                          if t.lower().startswith("redirect=")),
@@ -7063,6 +7093,8 @@ def _build_resilience_analysis(
         or bool(raw_dmarc.get("inheritance_lookup_failed"))
     )
 
+    from spf_execution_engine import _spf_permerror
+
     # -- SPF mechanism status --
     spf_record = raw_spf.get("record")
     # Two v=spf1 records leave "record" None with both in multiple_records, and
@@ -7094,6 +7126,17 @@ def _build_resilience_analysis(
             "Receivers will return PermError, which means SPF cannot provide a DMARC alignment path. "
             "This leaves DKIM as the only viable authentication mechanism."
         )
+    elif spf_record and _spf_permerror(raw_spf):
+        # Every other PermError the SPF card fails on: a syntax error, a
+        # broken include, a loop, more than two void lookups. This block
+        # said "SPF record is valid" and "SPF is functional" beside the red
+        # card (#342).
+        spf_status = "broken"
+        spf_note = (
+            "The SPF record has an error that makes receivers return PermError "
+            "(see the SPF card), so SPF cannot provide a DMARC alignment path. "
+            "This leaves DKIM as the only viable authentication mechanism."
+        )
     elif _publishes_null_spf(raw_spf):
         # v=spf1 -all authorizes nobody. The generic note below said SPF
         # "verifies that the sending server's IP address is authorized" and
@@ -7107,7 +7150,10 @@ def _build_resilience_analysis(
     elif spf_record:
         spf_status = "pass"
         spf_note = (
-            f"SPF record is valid ({spf_lookup_count}/10 lookups used). "
+            (f"An SPF record is published. At least {spf_lookup_count} of the 10 "
+               "lookups are used; one did not complete, so the total is not known. "
+               if raw_spf.get("spf_indeterminate") or raw_spf.get("lookup_truncated")
+               else f"SPF record is valid ({spf_lookup_count}/10 lookups used). ") +
             "SPF verifies that the sending server's IP address is authorized by the domain owner. "
             "However, SPF breaks when mail is forwarded because the forwarding server's IP "
             "is not in the original domain's SPF record."
