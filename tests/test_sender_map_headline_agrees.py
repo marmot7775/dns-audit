@@ -44,7 +44,7 @@ def test_headline_counts_the_services_that_need_setup(browser, senders_data):  #
         assert "Nothing to fix" not in m["subline"], m
         assert "2 services need setup" in m["jumps"], m
         assert "No problems found" not in m["note"], m
-        assert "If you'd like help with these changes" in m["note"], m
+        assert "I fix findings like these" in m["note"], m
         assert not errors, errors
     finally:
         ctx.close()
