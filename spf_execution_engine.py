@@ -248,7 +248,13 @@ def _spf_permerror(raw_spf: Optional[Dict]) -> bool:
         return True
     if (raw_spf.get("void_lookup_count") or 0) > 2:
         return True
+    # Two terms joined with no space (the engine reads the repaired text).
+    if raw_spf.get("repaired_record"):
+        return True
     rec = raw_spf.get("spf_recursive") or {}
+    # A syntax error in a record an include or redirect reaches.
+    if any(e.get("syntax_errors") for e in (rec.get("chain") or [])[1:]):
+        return True
     return bool(rec.get("permerror_domains") or rec.get("multiple_spf_domains")
                 or rec.get("loop_domains") or rec.get("mx_over_limit"))
 

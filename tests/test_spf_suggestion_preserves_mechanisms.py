@@ -119,4 +119,5 @@ def test_builder_skips_records_it_cannot_parse():
 
 
 def test_domain_with_no_spf_record_still_gets_a_starting_point():
-    assert _build_suggested_spf("", [GOOGLE]) == "v=spf1 include:_spf.google.com -all"
+    # ~all, the ending the plan's record for the same domain uses (#341).
+    assert _build_suggested_spf("", [GOOGLE]) == "v=spf1 include:_spf.google.com ~all"

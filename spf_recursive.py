@@ -739,9 +739,18 @@ def _count_recursive(domain: str, visited: Set[str], depth: int = 0,
                 node["truncated"] = True
                 continue
 
+            # "include:" with nothing after it is a syntax error the engine
+            # reports by its term. Walking it queried the empty name and
+            # added "Remove the include for ." (#348).
+            if not (mech.get("value") or "").strip().strip("."):
+                continue
+
             child = _count_recursive(
                 mech["value"], set(visited), depth + 1, max_depth, budget,
                 authorizing=authorizing and (mech.get("raw") or "")[:1] not in ("-", "~", "?"))
+            # How this record was reached, so a broken redirect is not
+            # called an include.
+            child["via"] = mtype
             node["children"].append(child)
             if child.get("lookup_status") == SPF_NXDOMAIN:
                 local_voids += 1
@@ -777,6 +786,7 @@ def _flatten_chain(node: Dict, chain: Optional[List[Dict]] = None, indent: int =
         "mx_over_limit": list(node.get("mx_over_limit") or []),
         # False below a negatively qualified include (RFC 7208 section 5.2).
         "authorizing": bool(node.get("authorizing", True)),
+        "via": node.get("via"),
         "failed_lookups": list(node.get("failed_lookups") or []),
         "syntax_errors": [list(e) for e in node.get("syntax_errors") or []],
     }
@@ -1068,6 +1078,31 @@ def count_spf_lookups(domain: str) -> Dict[str, Any]:
     # target returns "none" -- the name resolves and publishes no SPF record
     # -- the include produces a permerror. That is immediate and has nothing
     # to do with the two-void-lookup budget.
+    _via = {e["domain"]: e.get("via") for e in chain[1:]}
+    for target in [t for t in permerror_domains + nxdomain_domains
+                   if _via.get(t) == "redirect"]:
+        missing = ("does not exist (NXDOMAIN)" if target in nxdomain_domains
+                   else "resolves and publishes no SPF record")
+        result["issues"].append({
+            "severity": "error",
+            "issue": (f"Broken redirect: {target} "
+                      + ("does not exist" if target in nxdomain_domains
+                         else "publishes no SPF record")),
+            "plain_english": (
+                f"Your SPF record hands evaluation to {target} with redirect=, "
+                f"but {target} {missing}. RFC 7208 section 6.1 makes that a "
+                f"PermError: the redirect target's result is the result. SPF "
+                f"fails entirely."
+            ),
+            "impact": "SPF returns PermError. Authentication fails for every message.",
+            "fix": (
+                f"Point redirect= at a name that publishes an SPF record, or "
+                f"have {target} publish one."
+            ),
+        })
+    permerror_domains = [t for t in permerror_domains if _via.get(t) != "redirect"]
+    nxdomain_domains = [t for t in nxdomain_domains if _via.get(t) != "redirect"]
+
     for target in permerror_domains:
         result["issues"].append({
             "severity": "error",
@@ -1222,6 +1257,35 @@ def count_spf_lookups(domain: str) -> Dict[str, Any]:
     return result
 
 
+def cli_verdict(result: Dict[str, Any]) -> str:
+    """One word for the command line, agreeing with the web card.
+
+    count_spf_lookups sets its status from the lookup count, and the card
+    adds the rest (no record, two records, a broken include, void lookups,
+    syntax, an open record). The command line printed "Status: PASS" above
+    its own [ERROR] lines (#346).
+    """
+    chain = result.get("chain") or []
+    root = chain[0] if chain else {}
+    if root.get("lookup_status") == SPF_MULTIPLE:
+        return "FAIL (more than one SPF record)"
+    if not result.get("record"):
+        if root.get("lookup_status") == SPF_INDETERMINATE:
+            return "UNKNOWN (the lookup did not complete)"
+        return "NO SPF RECORD"
+    if result.get("status") == "fail":
+        return "FAIL"
+    if any(i.get("severity") == "error" for i in result.get("issues", [])):
+        return "FAIL"
+    if result.get("void_lookups", 0) > 2:
+        return "FAIL (more than 2 void lookups)"
+    if spf_syntax.record_errors(result["record"]):
+        return "FAIL (syntax error)"
+    if any(o.get("breadth") == "all" for o in open_authorizations(result.get("tree") or {})):
+        return "FAIL (authorizes every server)"
+    return str(result.get("status") or "").upper()
+
+
 if __name__ == "__main__":
     import sys
     domain = sys.argv[1] if len(sys.argv) > 1 else "netflix.com"
@@ -1232,7 +1296,7 @@ if __name__ == "__main__":
     print(f"{'='*60}")
     print(f"\nRecord: {result['record']}")
     print(f"\nTotal lookups: {result['total_lookups']} / {result['limit']}")
-    print(f"Status: {result['status'].upper()}")
+    print(f"Status: {cli_verdict(result)}")
     print(f"Summary: {result['summary']}")
 
     print("\nLookup Chain:")
@@ -1243,6 +1307,9 @@ if __name__ == "__main__":
         mechs = ", ".join(entry.get("lookup_mechanisms", []))
         error = f" [ERROR: {entry['error']}]" if entry.get("error") else ""
         print(f"{indent}{domain_str}: {lookups} lookups ({mechs}){error}")
+
+    for term, problem in spf_syntax.record_errors(result["record"] or ""):
+        print(f"\n  [ERROR] Syntax error in '{term}': {problem}")
 
     if result["issues"]:
         print("\nIssues:")

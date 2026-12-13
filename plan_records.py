@@ -33,6 +33,9 @@ was derived from the published record, so that two rows editing one
 record can be merged. ``build_change_set`` removes it.
 """
 import re
+
+import spf_syntax
+from spf_recursive import term_breadth
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional
 
@@ -139,38 +142,99 @@ def spf_lookup_terms(rec: str) -> int:
     return n
 
 
+def _is_all(term: str) -> bool:
+    return term.lstrip("+-~?").lower() == "all"
+
+
+def spf_is_open(rec: str) -> bool:
+    """True when a term of the record itself authorizes every server: +all,
+    a bare all, or a /0 range, read up to the first all (RFC 7208 section
+    5.1). What an include reaches is not visible from the text."""
+    for term in rec.split()[1:]:
+        if term_breadth(term) == "all":
+            return True
+        if _is_all(term):
+            return False
+    return False
+
+
 def spf_replace_all(rec: str, qualifier: str = "~") -> Optional[str]:
-    """The record with its all mechanism set to ``qualifier``all."""
+    """The record with its effective all set to ``qualifier``all, or None
+    when that all is already -all or ~all (or there is none).
+
+    Only the first all is evaluated (RFC 7208 section 5.1), so only it is
+    rewritten and any later all is dropped: "v=spf1 +all -all" used to come
+    back as "v=spf1 ~all -all", and "-all +all" as "-all ~all".
+    """
+    first = _first_all(rec)
+    if first not in ("+all", "?all"):
+        return None
+    out: List[str] = []
+    seen = False
+    for t in rec.split():
+        if _is_all(t):
+            if not seen:
+                out.append(f"{qualifier}all")
+            seen = True
+            continue
+        out.append(t)
+    return " ".join(out)
+
+
+def _first_all(rec: str) -> Optional[str]:
+    for t in rec.split()[1:]:
+        if _is_all(t):
+            low = t.lower()
+            return low if low[0] in "+-~?" else "+all"
+    return None
+
+
+def spf_close(rec: str, open_term: Optional[str] = None) -> Optional[str]:
+    """The record with what opens it to every server taken out: the named
+    top level term dropped, and a +all, bare all or ?all set to ~all.
+    None when the result would still be open, or would list no sender."""
     terms = rec.split()
-    out, changed = [], False
-    for t in terms:
-        if t.lower() in ("all", "+all", "?all"):
-            out.append(f"{qualifier}all")
-            changed = True
-        else:
-            out.append(t)
-    return " ".join(out) if changed else None
+    if open_term:
+        terms = [t for t in terms if t.lower() != open_term.lower()]
+    closed = " ".join(terms)
+    closed = spf_replace_all(closed, "~") or closed
+    if spf_is_open(closed) or closed == rec:
+        return None
+    # "v=spf1 ~all" lists no sender at all: that is a decision, not a fix.
+    if not [t for t in closed.split()[1:] if not _is_all(t) and "=" not in t.split(":")[0]]:
+        return None
+    return closed
 
 
 def spf_merge(records: List[str]) -> Optional[str]:
-    """One record carrying every mechanism of ``records``, or None when a
-    modifier (redirect=, exp=) makes the merge a judgment call."""
+    """One record carrying every evaluated mechanism of ``records``, or None
+    when the merge is a judgment call: a modifier (redirect=, exp=), or an
+    input that is open to every server or has a syntax error.
+
+    A pasted record must not authorize more than the published ones do. Each
+    record is read up to its first all, since later terms are never tested
+    (RFC 7208 section 5.1), and the merged all is the strictest published,
+    never + or bare.
+    """
     terms: List[str] = []
-    all_term: Optional[str] = None
+    alls: List[str] = []
     for rec in records:
         parts = rec.split()
         if not parts or parts[0].lower() != "v=spf1":
+            return None
+        if spf_is_open(rec) or spf_syntax.record_errors(rec):
             return None
         for t in parts[1:]:
             low = t.lower()
             if low.startswith(("redirect=", "exp=")):
                 return None
-            if low.lstrip("+-~?") == "all":
-                all_term = all_term or t
-                continue
+            if _is_all(t):
+                alls.append(low)
+                break
             if low not in (x.lower() for x in terms):
                 terms.append(t)
-    merged = " ".join(["v=spf1", *terms, all_term or "~all"])
+    all_term = "-all" if "-all" in alls else "~all"
+    merged = " ".join(["v=spf1", *terms, all_term])
     # RFC 7208 section 4.6.4: past 10 lookups the record is a PermError, and
     # the services it includes add their own on top of the terms counted
     # here, so a merge already at the limit is not offered.
