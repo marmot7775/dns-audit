@@ -17,10 +17,8 @@ Issues #393 to #400, found by reading reports for real shapes of domain:
 import io
 import os
 import re
-import subprocess
 import sys
 
-import pytest
 from pypdf import PdfReader
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
