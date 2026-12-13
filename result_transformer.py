@@ -2587,7 +2587,12 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
         # rows carry no impact: the action shows on its own.
         fix = _roadmap_fix_text(card)
         if fix:
-            items.append({"priority": "high" if card["status"] == "fail" else "low",
+            # An enforce MTA-STS policy that misses an MX host refuses mail
+            # to that host now: not a "could be stronger" row.
+            _sts_gap = (name == "MTA-STS" and card.get("policy_mode") == "enforce"
+                        and card.get("mx_uncovered"))
+            items.append({"priority": ("high" if card["status"] == "fail"
+                                       else "medium" if _sts_gap else "low"),
                           "_kind": "card_fix",
                           "protocol": name, "action": fix, "impact": "",
                           "plain_head": (card.get("plan_head")
@@ -6561,11 +6566,12 @@ def transform_spf(raw: Dict, has_mx: bool = True) -> Dict:
             "read the TXT records at the target."
         )
     elif not record and not has_mx:
-        # No MX says nothing about outbound mail: send-only domains have none.
+        # No MX says nothing about outbound mail: send-only domains have
+        # none. It does not settle inbound either: without MX, mail goes to
+        # the domain's own address (RFC 5321 section 5.1).
         explanation = (
-            "No SPF record found. This domain has no MX records, so it does not "
-            "receive email. If it sends none either, publish "
-            "<strong>v=spf1 -all</strong> to say so."
+            "No SPF record found, and this domain has no MX records. If it sends "
+            "no email, publish <strong>v=spf1 -all</strong> to say so."
         )
     elif not record:
         explanation = (
@@ -6657,7 +6663,7 @@ def transform_spf(raw: Dict, has_mx: bool = True) -> Dict:
         status = "pass"
     elif not record and not has_mx:
         details.append({"type": "info", "text": "No SPF record and no MX records"})
-        details.append({"type": "info", "text": "This domain does not appear to send or receive email"})
+        details.append({"type": "info", "text": "This domain does not appear to send email"})
         status = "warn"
     elif not record:
         # No SPF record but domain has MX (sends/receives mail) -- critical failure
@@ -8280,7 +8286,9 @@ def transform_mx(raw: Dict) -> Dict:
     status = _map_status(raw.get("status", "error"))
     records = raw.get("records", [])
     providers = raw.get("providers", [])
-    count = raw.get("record_count", 0)
+    # Distinct hosts, not records: one host at two preferences is one host.
+    count = raw.get("host_count", raw.get("record_count", 0))
+    _redundant = raw.get("redundant", count >= 2)
 
     # Null MX (RFC 7505): "0 ." means domain explicitly does not accept email.
     # mx_check strips the trailing dot off the hostname, so the record string
@@ -8387,8 +8395,10 @@ def transform_mx(raw: Dict) -> Dict:
     _is_major_provider = bool(providers)
 
     # Explanation
-    if count >= 2:
+    if count >= 2 and _redundant:
         explanation = f"MX records are configured with <strong>{count} hosts</strong> for redundancy."
+    elif count >= 2:
+        explanation = f"MX records name <strong>{count} hosts</strong>."
     elif _is_major_provider:
         explanation = (
             f"One MX record is configured, hosted by <strong>{_e(providers[0])}</strong>. "
@@ -8397,6 +8407,9 @@ def transform_mx(raw: Dict) -> Dict:
         )
     else:
         explanation = "Only one MX record is configured."
+        if raw.get("record_count", 0) > 1:
+            explanation = (f"Only one MX host is configured. It is listed in "
+                           f"{raw['record_count']} MX records, which adds no redundancy.")
     if providers:
         explanation += f" Provider: {_e(', '.join(providers))}."
 
@@ -8426,12 +8439,28 @@ def transform_mx(raw: Dict) -> Dict:
         resolved = mx_detail.get("resolved", False)
 
         provider_note = f" [{provider}]" if provider else ""
-        if resolved:
+        if mx_detail.get("ip_literal"):
+            # Not a host that fails to resolve. mx_check's own issue, added
+            # below, says what is wrong with it.
+            details.append({"type": "error", "text": f"Priority {priority}: {hostname} is an IP address, not a hostname"})
+        elif resolved and mx_detail.get("reachable") is False:
+            details.append({"type": "error", "text": (
+                f"Priority {priority}: {hostname} resolves only to "
+                f"{', '.join(mx_detail.get('unreachable_ips') or [])}, which senders cannot reach")})
+        elif resolved and (mx_detail.get("cname") or mx_detail.get("unreachable_ips")):
+            # Works, with a warning mx_check raised and the loop below prints.
+            details.append({"type": "warning", "text": f"Priority {priority}: {hostname}{provider_note} (resolves, see below)"})
+        elif resolved:
             details.append({"type": "good", "text": f"Priority {priority}: {hostname}{provider_note} (resolves)"})
+        elif resolved is None and "resolved" in mx_detail:
+            # The address lookup did not complete: not checked, not dangling.
+            details.append({"type": "info", "text": f"Priority {priority}: {hostname}{provider_note} (address lookup did not complete)"})
         else:
             details.append({"type": "error", "text": f"Priority {priority}: {hostname} does not resolve (dangling MX)"})
 
     if _null_misconfigured:
+        pass
+    elif count >= 2 and not _redundant:
         pass
     elif count >= 2:
         details.append({"type": "good", "text": "Multiple MX hosts provide failover redundancy"})
@@ -8445,6 +8474,8 @@ def transform_mx(raw: Dict) -> Dict:
     # Add any issues not already covered
     for issue in raw.get("issues", []):
         text = issue.get("plain_english") or issue.get("issue", "")
+        if (issue.get("issue") or "").startswith("Could not resolve MX host"):
+            continue  # said on the host's own row above
         if "dangling" not in text.lower() and "single" not in text.lower():
             details.append(_issue_to_detail(issue))
 
@@ -8656,8 +8687,36 @@ def transform_mta_sts(raw: Dict, domain: str, has_mx: bool = True, non_mail: boo
             "which disables enforcement. The record has no protective effect in this state."
         )
 
+    # A failing card does not keep the "Enforced" verdict. Two cases (RFC
+    # 8461): an enforce policy that matches none of the MX hosts is in force
+    # and refuses the domain's own mail (section 5); any other error makes
+    # the TXT record or the policy file invalid, so a sender that validates
+    # it applies no policy (sections 3.1 to 3.3).
+    _errors = [i for i in raw.get("issues", []) if i.get("severity") == "error"]
+    _no_mx_covered = (policy_mode == "enforce" and bool(raw.get("policy_mx_uncovered"))
+                      and raw.get("policy_mx_covered") == 0)
+    if policy_mode == "enforce" and _errors and _no_mx_covered and len(_errors) == 1:
+        verdict = "Enforced, but the policy names none of this domain's MX hosts"
+        explanation = (
+            "MTA-STS is in <strong>enforce</strong> mode (<a href=\"https://datatracker.ietf.org/doc/html/rfc8461\" target=\"_blank\" rel=\"noopener\">RFC 8461</a>), "
+            "and no <strong>mx</strong> line in the policy file matches an MX host this "
+            "domain publishes. A sender that honors the policy must not deliver to a host "
+            "the policy does not name, so mail from those senders is not delivered."
+        )
+    elif _errors and policy_mode in ("enforce", "testing"):
+        verdict = "Not in force: the record or the policy file is invalid"
+        explanation = (
+            f"The policy file says <strong>{_e(policy_mode)}</strong> mode "
+            "(<a href=\"https://datatracker.ietf.org/doc/html/rfc8461\" target=\"_blank\" rel=\"noopener\">RFC 8461</a>), "
+            "but the problem below makes the TXT record or the policy file invalid. A "
+            "sender that validates them applies no MTA-STS policy for this domain, "
+            "unless it still holds an earlier valid copy that has not expired."
+        )
+
     details = [_issue_to_detail(i) for i in raw.get("issues", [])]
-    fix = _first_fix(raw.get("issues", []))
+    # The first error is the fix: a warning listed ahead of it (a TXT tag
+    # finding, say) is not what the card fails on.
+    fix = _first_fix(_errors) or _first_fix(raw.get("issues", []))
     if not fix and policy_mode == "testing":
         fix = "Move to mode=enforce once TLS-RPT reports confirm reliable TLS delivery."
 
@@ -8699,6 +8758,9 @@ def transform_mta_sts(raw: Dict, domain: str, has_mx: bool = True, non_mail: boo
             if i.get("fix") and not i["fix"].startswith("Move to mode=enforce")],
         "policy_mx": raw.get("policy_mx") or [],
         "policy_max_age": raw.get("policy_max_age"),
+        # MX hosts no mx line matches. In enforce mode mail to them is
+        # refused today, so the plan ranks the row above the optional ones.
+        "mx_uncovered": raw.get("policy_mx_uncovered") or [],
     }
 
 

@@ -52,11 +52,16 @@ MX_PROVIDERS = [
     (r"\.protonmail\.ch$", "ProtonMail"),
     (r"\.proton\.me$", "Proton Mail"),
     (r"\.emailsrvr\.com$", "Rackspace"),
-    (r"\.amazonaws\.com$", "Amazon SES"),
+    # Only the SES inbound endpoints. Any other amazonaws.com name (an EC2
+    # instance's public DNS name, say) is a server the customer runs.
+    (r"(^|\.)inbound-smtp\.[a-z0-9-]+\.amazonaws\.com$", "Amazon SES"),
     (r"\.awsapps\.com$", "Amazon WorkMail"),
-    (r"\.secureserver\.net$", "GoDaddy"),
+    # Not ip-*.ip.secureserver.net, the names of GoDaddy's rented servers.
+    (r"(?<!\.ip)\.secureserver\.net$", "GoDaddy"),
     (r"\.privateemail\.com$", "Namecheap"),
-    (r"\.hostinger\.", "Hostinger"),
+    # hostinger.com and its country domains (hostinger.in, hostinger.co.uk),
+    # anchored at the end so ".hostinger." inside another name does not match.
+    (r"\.hostinger\.(com|[a-z]{2}|com?\.[a-z]{2})$", "Hostinger"),
     (r"\.icloud\.com$", "Apple iCloud"),
     (r"\.migadu\.com$", "Migadu"),
     (r"\.mtasv\.net$", "Postmark"),
@@ -65,7 +70,6 @@ MX_PROVIDERS = [
     (r"\.spamexperts\.com$", "SpamExperts"),
     (r"\.antispamcloud\.com$", "SpamExperts"),
     (r"\.mx\.cloudflare\.net$", "Cloudflare Email Routing"),
-    (r"\.cloudflare\.net$", "Cloudflare"),
 ]
 
 COMPILED_PROVIDERS = [(re.compile(pat, re.IGNORECASE), name) for pat, name in MX_PROVIDERS]
@@ -91,6 +95,44 @@ def _is_ip_address(value: str) -> bool:
         return False
 
 
+# Addresses no sender on the internet can deliver to: loopback, RFC 1918,
+# shared address space, link-local, unspecified, and IPv6 unique local. An MX
+# host that has only these is as broken as one with no address at all.
+_UNREACHABLE_NETWORKS = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+    "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+    "::/128", "::1/128", "fc00::/7", "fe80::/10",
+)]
+
+
+def _is_unreachable_address(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return any(addr.version == net.version and addr in net
+               for net in _UNREACHABLE_NETWORKS)
+
+
+def _resolve_host(hostname: str, rdtype: str) -> tuple:
+    """(addresses, alias target) for one host's A or AAAA lookup.
+
+    The alias target is the canonical name the answer came from when the
+    host is a CNAME, else None.
+    """
+    try:
+        answer = _get_resolver().resolve(hostname, rdtype)
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        return [], None
+    except dns.exception.DNSException:
+        return None, None
+    asked = hostname.lower().rstrip(".")
+    canonical = str(getattr(answer, "canonical_name", None) or "").lower().rstrip(".")
+    return [str(r) for r in answer], (canonical if canonical and canonical != asked else None)
+
+
 def _resolve_addresses(hostname: str, rdtype: str) -> Optional[List[str]]:
     """A or AAAA addresses for one host.
 
@@ -98,12 +140,7 @@ def _resolve_addresses(hostname: str, rdtype: str) -> Optional[List[str]]:
     when the lookup itself failed (timeout, SERVFAIL): nothing was learned,
     so the host must not be called dangling on that basis.
     """
-    try:
-        return [str(r) for r in _get_resolver().resolve(hostname, rdtype)]
-    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
-        return []
-    except dns.exception.DNSException:
-        return None
+    return _resolve_host(hostname, rdtype)[0]
 
 
 def _dangling_mx_issue(domain: str, hostname: str) -> Dict[str, str]:
@@ -200,12 +237,34 @@ def check_mx(domain: str, executor=None) -> Dict[str, Any]:
 
     if not raw_mx:
         result["status"] = "warning"
-        result["issues"].append(_make_issue(
-            "warning", "No MX records found",
-            f"No MX records for {domain}. Senders fall back to the domain's A or AAAA "
-            "record (RFC 5321 section 5.1), so mail is still attempted if that host runs SMTP.",
-            "Mail arrives at the A record host, or bounces if nothing listens there.",
-            "Add at least one MX record."))
+        # RFC 5321 section 5.1: with no MX the domain itself is the implicit
+        # MX, which needs an A or AAAA record at the name. True, False, or
+        # None when that lookup did not complete.
+        _apex = [_resolve_addresses(domain, t) for t in ("A", "AAAA")]
+        if any(_apex):
+            result["apex_has_address"] = True
+            result["issues"].append(_make_issue(
+                "warning", "No MX records found",
+                f"No MX records for {domain}. Senders fall back to the domain's A or AAAA "
+                "record (RFC 5321 section 5.1), so mail is still attempted if that host runs SMTP.",
+                "Mail arrives at the A record host, or bounces if nothing listens there.",
+                "Add at least one MX record."))
+        elif None in _apex:
+            result["apex_has_address"] = None
+            result["issues"].append(_make_issue(
+                "warning", "No MX records found",
+                f"No MX records for {domain}. Senders fall back to the domain's A or AAAA "
+                "record when it has one (RFC 5321 section 5.1). That address lookup did not "
+                "complete, so this audit cannot say whether mail is still attempted.",
+                "", "Add at least one MX record."))
+        else:
+            result["apex_has_address"] = False
+            result["issues"].append(_make_issue(
+                "warning", "No MX records found",
+                f"No MX records for {domain}, and no A or AAAA record either, so senders "
+                "have no host to deliver to (RFC 5321 section 5.1). Mail to this domain bounces.",
+                "The domain cannot receive email.",
+                "Add at least one MX record."))
         return result
 
     raw_mx.sort(key=lambda x: x[0])
@@ -252,7 +311,7 @@ def check_mx(domain: str, executor=None) -> Dict[str, Any]:
     # one after another they were most of this check's time.
     lookups = [(h, t) for _, h in raw_mx if not _is_ip_address(h) for t in ("A", "AAAA")]
     mapper = executor.map if executor is not None else map
-    addresses = dict(zip(lookups, mapper(lambda ht: _resolve_addresses(*ht), lookups)))
+    addresses = dict(zip(lookups, mapper(lambda ht: _resolve_host(*ht), lookups)))
 
     # Analyze each MX host
     seen_providers = set()
@@ -266,6 +325,7 @@ def check_mx(domain: str, executor=None) -> Dict[str, Any]:
         }
 
         if _is_ip_address(hostname):
+            mx_detail["ip_literal"] = True
             result["issues"].append(_make_issue(
                 "error", f"MX points to IP address: {hostname}",
                 "RFC 5321 requires MX to point to hostnames, not IPs.",
@@ -281,9 +341,48 @@ def check_mx(domain: str, executor=None) -> Dict[str, Any]:
                 seen_providers.add(provider)
                 result["providers"].append(provider)
 
-        _a, _aaaa = addresses[(hostname, "A")], addresses[(hostname, "AAAA")]
+        (_a, _a_alias), (_aaaa, _aaaa_alias) = addresses[(hostname, "A")], addresses[(hostname, "AAAA")]
         mx_detail["ips"] = (_a or []) + (_aaaa or [])
         mx_detail["resolved"] = bool(mx_detail["ips"])
+
+        _alias = _a_alias or _aaaa_alias
+        if _alias and mx_detail["resolved"]:
+            # RFC 2181 section 10.3: the name in an MX record "must not be
+            # an alias". RFC 5321 section 5.1 puts a CNAME answer for an MX
+            # target outside the standard.
+            mx_detail["cname"] = _alias
+            result["issues"].append(_make_issue(
+                "warning", f"MX host '{hostname}' is a CNAME",
+                f"'{hostname}' is a CNAME to {_alias}. An MX record must name a host with "
+                "its own A or AAAA records, not an alias (RFC 2181 section 10.3, RFC 5321 "
+                "section 5.1). Most senders follow the alias, but they are not required to.",
+                "Delivery through this MX depends on each sender tolerating the alias.",
+                f"Point the MX record at {_alias} directly, or replace the CNAME at "
+                f"'{hostname}' with A or AAAA records."))
+
+        _unreachable = [ip for ip in mx_detail["ips"] if _is_unreachable_address(ip)]
+        if _unreachable:
+            mx_detail["unreachable_ips"] = _unreachable
+            _all = len(_unreachable) == len(mx_detail["ips"]) and _a is not None and _aaaa is not None
+            mx_detail["reachable"] = not _all
+            _list = ", ".join(_unreachable)
+            if _all:
+                result["issues"].append(_make_issue(
+                    "error", f"MX host '{hostname}' has no public address",
+                    f"'{hostname}' resolves only to {_list}, a private, loopback or "
+                    "otherwise local address. Senders on the internet cannot reach it, so "
+                    "mail for this MX is not delivered.",
+                    "Mail delivery will fail for this MX.",
+                    f"Point '{hostname}' at the public address of the mail server, or "
+                    "remove this MX record."))
+            else:
+                result["issues"].append(_make_issue(
+                    "warning", f"MX host '{hostname}' lists a private address",
+                    f"'{hostname}' also resolves to {_list}, a private, loopback or "
+                    "otherwise local address that senders on the internet cannot reach. "
+                    "A sender that tries it first waits for it to fail.",
+                    "Slower or failed delivery attempts.",
+                    f"Remove {_list} from the address records of '{hostname}'."))
 
         if not mx_detail["resolved"]:
             if _a is None or _aaaa is None:
@@ -312,13 +411,45 @@ def check_mx(domain: str, executor=None) -> Dict[str, Any]:
     #
     # Detected with _detect_provider, the same matcher the MX card's own
     # provider column uses, rather than a second list kept in step by hand.
-    if len(raw_mx) == 1 and not _detect_provider(raw_mx[0][1]):
+    #
+    # Hosts are counted, not records: one host listed at two preferences is
+    # still one host. A host that cannot take mail at all (an IP literal, no
+    # address, only private addresses) has its own error and is no failover.
+    _distinct = list(dict.fromkeys(h.lower().rstrip(".") for _, h in raw_mx))
+    result["host_count"] = len(_distinct)
+    _usable = {
+        d["hostname"].lower().rstrip("."): set(d["ips"])
+        for d in result["mx_details"]
+        if not d.get("ip_literal") and d["resolved"] is not False
+        and d.get("reachable", True)
+    }
+    # Two names on one address are one server. Left alone when a lookup did
+    # not complete or a provider runs the hosts.
+    _all_ips = set().union(*_usable.values()) if _usable else set()
+    _shared = (
+        len(_usable) >= 2 and len(_all_ips) == 1 and not result["providers"]
+        and all(d["resolved"] for d in result["mx_details"]
+                if not d.get("ip_literal"))
+    )
+    result["redundant"] = len(_usable) >= 2 and not _shared
+    _broken_only = not _usable
+    if len(_distinct) == 1 and not _broken_only and not _detect_provider(raw_mx[0][1]):
         result["issues"].append(_make_issue(
             "warning", "Only one MX record (no redundancy)",
             "If this host becomes unavailable, inbound mail queues at the "
             "sending server and may eventually bounce.",
             "Single point of failure.",
             "Add a secondary MX record for failover."))
+    elif _shared:
+        _ip = next(iter(_all_ips))
+        result["shared_address"] = _ip
+        result["issues"].append(_make_issue(
+            "warning", "MX hosts share one address (no redundancy)",
+            f"{', '.join(_usable)} all resolve to {_ip}: one address under "
+            f"{len(_usable)} names. If that address becomes unavailable, inbound mail "
+            "queues at the sending server and may eventually bounce.",
+            "No failover.",
+            "Point a second MX record at a mail server on a different address."))
 
     # Duplicate priorities
     from collections import Counter

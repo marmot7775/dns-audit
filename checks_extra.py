@@ -274,8 +274,21 @@ def _validate_mta_sts_txt(record: str) -> Tuple[Dict[str, str], List[Dict]]:
             ))
             continue
         key, _, value = part.partition("=")
-        key = key.strip().lower()
+        _written = key.strip()
+        key = _written.lower()
         value = value.strip()
+        # RFC 8461 section 3.1: sts-id = %s"id=", a case-sensitive string
+        # (RFC 7405). The version tag's case is settled before this runs.
+        if key == "id" and _written != "id":
+            issues.append(_make_issue(
+                "warning", f"MTA-STS tag '{_written}' should be written 'id'",
+                f"The record writes the id tag as '{_written}'. RFC 8461 section 3.1 "
+                "defines it as the lowercase 'id', case sensitive. Many senders accept "
+                "either, but one that follows the grammar exactly finds no id and "
+                "ignores the record.",
+                "A strict sender applies no MTA-STS policy for this domain.",
+                f"Write the tag in lowercase: id={value}",
+            ))
         if key in tags:
             issues.append(_make_issue(
                 "warning", f"Duplicate MTA-STS tag: '{key}'",
@@ -365,8 +378,22 @@ def _validate_mta_sts_policy(policy_text: str, domain: str) -> Tuple[Dict[str, A
             continue
 
         key, _, value = line.partition(":")
-        key = key.strip().lower()
+        _written = key.strip()
+        key = _written.lower()
         value = value.strip()
+
+        # RFC 8461 section 3.2 writes the field names as case-sensitive
+        # strings: %s"version", %s"mode", %s"mx", %s"max_age" (RFC 7405).
+        if key in ("version", "mode", "mx", "max_age") and _written != key:
+            issues.append(_make_issue(
+                "warning", f"Policy field '{_written}' should be written '{key}'",
+                f"The policy file writes the {key} field as '{_written}'. RFC 8461 "
+                f"section 3.2 defines the name as the lowercase '{key}', case sensitive. "
+                "Many senders accept either, but one that follows the grammar exactly "
+                f"reads '{_written}' as an unknown field and ignores the line.",
+                f"A strict sender reads the policy as having no {key} line.",
+                f"Write the field name in lowercase: '{key}: {value}'.",
+            ))
 
         # RFC 8461 section 3.2: for a duplicated field every entry after the
         # first SHALL be ignored, so the first value stays in force. mx is
@@ -400,6 +427,20 @@ def _validate_mta_sts_policy(policy_text: str, domain: str) -> Tuple[Dict[str, A
                     "Policy behavior is undefined.",
                     "Set mode to 'enforce', 'testing', or 'none'.",
                 ))
+            # The mode values are case-sensitive too: %s"testing" /
+            # %s"enforce" / %s"none".
+            if value.lower() in valid_modes and value != value.lower():
+                issues.append(_make_issue(
+                    "warning", f"MTA-STS mode '{value}' should be written '{value.lower()}'",
+                    f"The policy file gives the mode as '{value}'. RFC 8461 section 3.2 "
+                    f"defines the value as the lowercase '{value.lower()}', case "
+                    "sensitive. Many senders accept either case, but one that follows the "
+                    "grammar exactly finds no valid mode and does not apply the policy.",
+                    "A strict sender applies no MTA-STS policy for this domain.",
+                    f"Write the value in lowercase: 'mode: {value.lower()}'.",
+                ))
+            if value.lower() not in valid_modes:
+                pass
             elif value.lower() == "none":
                 issues.append(_make_issue(
                     "info", "MTA-STS mode is 'none' (disabled)",
@@ -499,7 +540,28 @@ def _validate_mta_sts_policy(policy_text: str, domain: str) -> Tuple[Dict[str, A
                      if not any(_covers(p, h) for p in patterns)]
         unused = [p for p in patterns
                   if not any(_covers(p, h) for h in actual_mx_hosts)]
-        if uncovered:
+        policy["mx_uncovered"] = uncovered
+        policy["mx_covered"] = len(actual_mx_hosts) - len(uncovered)
+        if uncovered and len(uncovered) == len(actual_mx_hosts) and policy["mode"] == "enforce":
+            # RFC 8461 section 5: in enforce mode a sender "MUST NOT deliver
+            # the message to hosts that fail MX matching". With no MX host
+            # matched there is no host left to deliver to.
+            hosts_str = ", ".join(uncovered)
+            n = len(uncovered)
+            issues.append(_make_issue(
+                "error",
+                "The MTA-STS policy is in enforce mode and matches none of this "
+                "domain's MX hosts",
+                f"No mx line in the policy matches {hosts_str}, and the policy is in "
+                "enforce mode. Senders that honor MTA-STS, Gmail and Microsoft among "
+                f"them, will not deliver to {'any of those hosts' if n > 1 else 'that host'}, "
+                "so their mail to this domain is not delivered (RFC 8461 section 5).",
+                "Inbound mail from senders that honor MTA-STS is refused.",
+                f"Add an mx line for {hosts_str} to the policy file, or a wildcard line "
+                f"that covers {'them' if n > 1 else 'it'}, and change the id in the "
+                f"_mta-sts.{domain} TXT record so senders fetch the new policy.",
+            ))
+        elif uncovered:
             hosts_str = ", ".join(uncovered)
             n = len(uncovered)
             issues.append(_make_issue(
@@ -693,6 +755,8 @@ def check_mta_sts(domain: str) -> Dict[str, Any]:
                     result["policy_mode"] = policy_data.get("mode")
                     result["policy_mx"] = policy_data.get("mx_patterns", [])
                     result["policy_max_age"] = policy_data.get("max_age")
+                    result["policy_mx_uncovered"] = policy_data.get("mx_uncovered") or []
+                    result["policy_mx_covered"] = policy_data.get("mx_covered")
                     result["issues"].extend(policy_issues)
             elif resp.status_code == 404:
                 result["issues"].append(_make_issue(

@@ -214,9 +214,10 @@ def test_d11_at_ten_lookups_nothing_fails_yet(audit):
 def test_d12_no_mx_does_not_mean_no_mail_sent(audit):
     card = _card(audit(_zone(spf=None, mx=False), D), "SPF")
     assert "does not send or receive email" not in card["explanation"]
+    assert "does not receive email" not in card["explanation"]
     assert card["explanation"].startswith(
-        "No SPF record found. This domain has no MX records, so it does not receive email. "
-        "If it sends none either, publish")
+        "No SPF record found, and this domain has no MX records. "
+        "If it sends no email, publish")
 
 
 def test_d13_mta_sts_enforce_verdict(audit):

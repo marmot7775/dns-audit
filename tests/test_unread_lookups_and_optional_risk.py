@@ -62,7 +62,7 @@ def test_dane_with_no_tlsa_is_still_absent(audit):
 
 
 def test_an_unread_tls_rpt_does_not_raise_the_mta_sts_anomaly():
-    raw = {"mta_sts": {"txt_record": "v=STSv1; id=1"},
+    raw = {"mta_sts": {"txt_record": "v=STSv1; id=1", "policy_mode": "enforce"},
            "tls_rpt": {"status": "unavailable", "record": None}}
     assert not [a for a in detect_anomalies(raw, has_mx=True)
                 if "TLS-RPT" in a["title"]]

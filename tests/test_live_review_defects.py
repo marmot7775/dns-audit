@@ -58,7 +58,11 @@ def test_an_mx_host_no_policy_line_covers_is_a_warning():
 
 def test_a_wildcard_covers_one_label_only():
     issues = _policy_issues(["*.mail.test"], ["a.b.mail.test"])
-    assert any(i["severity"] == "warning" for i in issues), issues
+    # Not covered, and it is the only MX host of an enforce policy, so the
+    # finding is an error (RFC 8461 section 5), not a warning.
+    uncovered = [i for i in issues if "a.b.mail.test" in i["plain_english"]
+                 and "No mx line" in i["plain_english"]]
+    assert [i["severity"] for i in uncovered] == ["error"], issues
 
 
 def _duplicate_tls_rpt_card():
