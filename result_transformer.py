@@ -1011,7 +1011,8 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
         spoof_color = "amber"
 
     _spoof_detail_override = None
-    if dmarc_status == "fail" and attack_surface and spoof_color != "red":
+    if (dmarc_status == "fail" and attack_surface and spoof_color != "red"
+            and not dmarc.get("inherited_from")):
         # The card fails for a record receivers may discard (a duplicated
         # tag, a character they cannot parse). The vectors are read from the
         # policy text, so the tile said "Full" under a headline that said
