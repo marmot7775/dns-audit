@@ -125,11 +125,13 @@ GET  /api/audit?domain=example.com              JSON response
 GET  /api/audit/stream?domain=example.com       SSE streaming
 GET  /api/audit/{domain}/pdf                    PDF download (appendix=0 leaves out Part 2)
 GET  /api/ct?domain=example.com                 The Certificate Transparency card alone, asked again
+GET  /api/step-check?domain=example.com&host=_dmarc.example.com&type=TXT
+                                                Is one record from the plan live (one uncached lookup, nothing kept)
 POST /api/usage                                 Usage notes from the two sister tools
 GET  /api/health                                Health check (DNS resolution, negative lookups, threads, running commit)
 ```
 
-Optional parameters on the audit and PDF endpoints: `selector`, `scope`. The audit, stream, PDF and CT endpoints share one rate limit of 10 requests per IP per minute. Results cached for 5 minutes.
+Optional parameters on the audit and PDF endpoints: `selector`, `scope`. The audit, stream, PDF and CT endpoints share one rate limit of 10 requests per IP per minute. Step checks have their own, 30 per IP per minute, so walking a plan does not use up the audits. Usage notes are limited per IP per hour. Results are cached for 5 minutes, or 30 seconds when a lookup behind DMARC, SPF, DKIM, MX or the nameservers did not complete. `fresh=1` on the audit and stream endpoints asks for a new run; it is honoured once the cached result is 30 seconds old, and the page sends it when you run the same audit again.
 
 ## Self-Hosting
 

@@ -237,6 +237,15 @@ let auditInFlight = false;
 // Counts runAudit calls, so a result's delayed reveal can tell that a newer
 // audit has started since.
 let auditSeq = 0;
+// The domain the latest runAudit call asked for, so a failed audit can put
+// its own name in the address bar.
+let auditDomain = '';
+
+// Scrolls glide unless the reader asked for reduced motion; then they jump.
+// 'auto' defers to the stylesheet, which turns smooth scrolling off for them.
+function scrollBehavior() {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+}
 // Ids for the collapsible sections, so each toggle can name what it controls.
 let _cdSectionSeq = 0;
 let _piGuidanceSeq = 0;
@@ -343,6 +352,33 @@ document.getElementById('selector-toggle').addEventListener('click', () => {
     }
 });
 
+// A selector belongs to the domain it was run with. selectorDomain is that
+// domain, or null while the field holds a value the reader has just typed
+// (or a shared link carried) and no audit has used yet.
+let selectorDomain = null;
+document.getElementById('selector-input').addEventListener('input', () => { selectorDomain = null; });
+
+// The selector this audit of this domain should send. A value left over from
+// another domain is cleared first: the results page used to hide the field
+// and keep its value, so the next domain was graded against a selector
+// nobody named for it. While a selector is in use the field stays on the
+// results page (has-selector), where it can be read and changed.
+function selectorFor(domain) {
+    const input = document.getElementById('selector-input');
+    if (!input) return '';
+    if (input.value.trim() && selectorDomain && selectorDomain !== domain) {
+        input.value = '';
+        document.getElementById('selector-field').classList.remove('visible');
+        const toggle = document.getElementById('selector-toggle');
+        toggle.classList.remove('active');
+        toggle.setAttribute('aria-expanded', 'false');
+    }
+    const value = input.value.trim();
+    if (value) selectorDomain = domain;
+    document.querySelector('.audit-input-section')?.classList.toggle('has-selector', !!value);
+    return value;
+}
+
 // -- Check URL for domain parameter on load --
 document.addEventListener('DOMContentLoaded', () => {
     const params = new URLSearchParams(window.location.search);
@@ -400,7 +436,7 @@ document.addEventListener('DOMContentLoaded', () => {
     backToTop.setAttribute('aria-label', 'Back to top');
     document.body.appendChild(backToTop);
     backToTop.addEventListener('click', () => {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        window.scrollTo({ top: 0, behavior: scrollBehavior() });
     });
     window.addEventListener('scroll', () => {
         backToTop.classList.toggle('visible', window.scrollY > 500);
@@ -464,17 +500,23 @@ function _showInlineError(msg) {
         errEl = document.createElement('div');
         errEl.id = 'domain-inline-error';
         errEl.className = 'domain-inline-error';
+        // Announced when it appears, and tied to the input it is about.
+        errEl.setAttribute('role', 'alert');
         domainInput.parentNode.insertBefore(errEl, domainInput.nextSibling);
     }
     errEl.textContent = msg;
     errEl.style.display = 'block';
     domainInput.classList.add('input-error');
+    domainInput.setAttribute('aria-invalid', 'true');
+    domainInput.setAttribute('aria-describedby', 'domain-inline-error');
 }
 
 function _clearInlineError() {
     const errEl = document.getElementById('domain-inline-error');
-    if (errEl) errEl.style.display = 'none';
+    if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
     domainInput.classList.remove('input-error');
+    domainInput.removeAttribute('aria-invalid');
+    domainInput.removeAttribute('aria-describedby');
 }
 
 // Clear the inline error as the user types. There is no live validity mark:
@@ -527,6 +569,7 @@ async function runAudit(domain) {
     const signal = controller.signal;
     auditInFlight = true;
     auditSeq += 1;
+    auditDomain = domain;
 
     // Idle watchdog. A stalled TCP connection (Cloudflare drops it, the laptop
     // sleeps, the phone moves from Wi-Fi to LTE) leaves reader.read() hanging:
@@ -552,10 +595,15 @@ async function runAudit(domain) {
     showLoading();
     hideResults();
 
-    const selectorVal = document.getElementById('selector-input')?.value?.trim() || '';
+    const selectorVal = selectorFor(domain);
     let streamUrl = `${API_BASE}/audit/stream?domain=${encodeURIComponent(domain)}`;
     if (selectorVal) streamUrl += `&selector=${encodeURIComponent(selectorVal)}`;
     if (currentScope && currentScope !== 'complete') streamUrl += `&scope=${encodeURIComponent(currentScope)}`;
+    // Running the audit already on the page again is a rerun: ask the server
+    // for a new run, not its saved result from before a DNS change.
+    const rerun = !!lastAuditData && lastAuditData.domain === domain
+        && _resultScope(lastAuditData) === (currentScope || 'complete');
+    if (rerun) streamUrl += '&fresh=1';
 
     try {
         resetIdleTimer();
@@ -637,6 +685,7 @@ async function runAudit(domain) {
             let auditUrl = `${API_BASE}/audit?domain=${encodeURIComponent(domain)}`;
             if (selectorVal) auditUrl += `&selector=${encodeURIComponent(selectorVal)}`;
             if (currentScope && currentScope !== 'complete') auditUrl += `&scope=${encodeURIComponent(currentScope)}`;
+            if (rerun) auditUrl += '&fresh=1';
             const resp = await fetch(auditUrl, { signal });
             if (!resp.ok) {
                 const fallbackErr = await resp.json().catch(() => ({}));
@@ -720,7 +769,7 @@ function showLoading() {
     topBar.style.opacity = '1';
 
     // Scroll so the loading bar is visible
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: scrollBehavior() });
 }
 
 function updateLoadingProgress(step, progressPct, detail) {
@@ -749,6 +798,19 @@ function hideResults() {
 
 function showError(message, kind = '') {
     document.title = DEFAULT_TITLE;
+    // The address bar follows what is on screen. Left on the last good
+    // result, a reload or a copied link showed another domain's audit; now a
+    // reload asks for the failed domain again.
+    if (auditDomain) {
+        const url = new URL(window.location);
+        url.searchParams.set('d', auditDomain);
+        url.searchParams.set('scope', currentScope);
+        const sel = document.getElementById('selector-input')?.value?.trim() || '';
+        if (sel) url.searchParams.set('sel', sel);
+        else url.searchParams.delete('sel');
+        url.hash = '';
+        window.history.replaceState({}, '', url);
+    }
     // Clear the top progress bar. Left at its partial width it reads as
     // "still loading" next to the error card.
     const topBar = document.querySelector('.top-progress-bar');
@@ -855,7 +917,7 @@ function renderResults(data, selector = '') {
             // PDF, Export and Share buttons the scroll was meant to show.
             const headerH = document.querySelector('.site-header')?.offsetHeight || 0;
             const y = resultsSection.getBoundingClientRect().top + window.pageYOffset - headerH - 12;
-            window.scrollTo({ top: y, behavior: 'smooth' });
+            window.scrollTo({ top: y, behavior: scrollBehavior() });
         }
 
         // Update URL for sharing
@@ -883,7 +945,23 @@ function renderResults(data, selector = '') {
     const now = (auditedAt && !isNaN(auditedAt)) ? auditedAt : new Date();
     const tsText = now.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
         + ' ' + now.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
-    document.getElementById('result-timestamp').textContent = `${tsText}  \u00b7  ${auditDuration}s`;
+    const tsEl = document.getElementById('result-timestamp');
+    tsEl.textContent = `${tsText}  \u00b7  ${auditDuration}s`;
+    // A result the server answered from memory says so and offers a new run.
+    if (data._cached || data.cached) {
+        const mins = Math.max(0, Math.round((Date.now() - now.getTime()) / 60000));
+        const age = mins < 1 ? 'under a minute' : (mins === 1 ? '1 minute' : `${mins} minutes`);
+        const note = document.createElement('span');
+        note.className = 'audit-cached-note';
+        note.append(`  \u00b7  Saved result from ${age} ago. `);
+        const again = document.createElement('button');
+        again.type = 'button';
+        again.className = 'rtc-rerun';
+        again.textContent = 'Run it again';
+        again.addEventListener('click', () => runAudit(data.domain));
+        note.append(again);
+        tsEl.append(note);
+    }
 
     // Prompt 2: Record to recent audits in localStorage
     _recordRecentAudit(data.domain);
@@ -980,7 +1058,11 @@ function renderResults(data, selector = '') {
     const signals = data.defensive_signals || [];
     const sendsMail = !data.defensive_dns &&
         !signals.includes('null_mx') && !signals.includes('null_spf');
+    // Work the Sender Map shows counts as something to change, so the note
+    // does not say "No problems found" under a map that says "Needs setup".
     _renderContactNote(failCount, warnCount, unavailableCount, sendsMail);
+    const mapOpen = senderMapOpenParts(data).reduce((n, p) => n + p.count, 0);
+    if (mapOpen && !failCount && !warnCount) _renderContactNote(0, mapOpen, unavailableCount, sendsMail);
 
     document.title = auditTabTitle(counts, data.domain);
 
@@ -1148,11 +1230,9 @@ function renderResults(data, selector = '') {
         }
         // Attach change detection history to each check card
         if (data.change_detection && data.change_detection.changes) {
-            const checkName = (check.name || '').toLowerCase().replace(/\s+/g, '');
-            const relevant = data.change_detection.changes.filter(c => {
-                const rt = (c.record_type || '').toLowerCase().replace(/[:\s]/g, '');
-                return rt === checkName || rt.startsWith(checkName);
-            });
+            // The server names the card each change belongs on. Matching
+            // the record type against the card name left "mx" off "MX Records".
+            const relevant = data.change_detection.changes.filter(c => c.card === check.name);
             if (relevant.length > 0) {
                 check._change_history = relevant;
             }
@@ -1339,6 +1419,40 @@ function senderMapNodes(map) {
     return nodes.sort((a, b) => rank(a) - rank(b));
 }
 
+// What the map shows as still to do, in the words of its legend: services
+// with a required record missing, services with a risk on a record of their
+// own, and risks or warnings no service claims. The headline and the closing
+// note read this, so they cannot say "Nothing to fix" around a map that
+// says "Needs setup". Empty when the map is not drawn (renderSenderMap).
+function senderMapOpenParts(data) {
+    const map = data && data.sendermap;
+    if (_resultScope(data) !== 'senders' || !map || !(map.services || []).length) return [];
+    const nodes = senderMapNodes(map);
+    const missing = nodes.filter(n => n.state === 'missing').length;
+    const risk = nodes.filter(n => n.state === 'risk').length;
+    const across = domainFindings(map).length;
+    const parts = [];
+    if (missing) parts.push({ jump: 'missing', count: missing, text: `${missing} ${missing === 1 ? 'service needs' : 'services need'} setup` });
+    if (risk) parts.push({ jump: 'risk', count: risk, text: `${risk} ${risk === 1 ? 'service has' : 'services have'} a risk` });
+    if (across) parts.push({ jump: 'domain', count: across, text: `${across} to check across the domain` });
+    return parts;
+}
+
+// A count in the headline goes to the map and opens the first service in
+// that state; the domain count goes to the list above the map.
+function openSenderMapPart(jump) {
+    const slot = document.getElementById('sender-map-slot');
+    if (!slot) return;
+    const target = jump === 'domain'
+        ? slot.querySelector('.smap-domain-findings')
+        : slot.querySelector(`.smap-node.smap-${jump}`);
+    if (!target) return;
+    if (jump !== 'domain') { target.click(); target.focus({ preventScroll: true }); }
+    const headerH = document.querySelector('.site-header')?.offsetHeight || 0;
+    const y = slot.getBoundingClientRect().top + window.pageYOffset - headerH - 12;
+    window.scrollTo({ top: y, behavior: scrollBehavior() });
+}
+
 const SMAP_STATE_WORD = {
     ready: 'Set up', missing: 'Needs setup', risk: 'Has a risk', unverified: 'Found by name',
     account: 'Account only', reporting: 'Gets your reports',
@@ -1399,9 +1513,10 @@ function _smapDetail(node, map) {
 // Sendermap's story ends by naming the lookups this audit leaves off (the
 // website, sending subdomains) as "turned off", the words of its command
 // line. On this page they read as a setting the visitor can change, so that
-// sentence goes.
+// sentence goes. It is the story's last sentence and can hold full stops of
+// its own ("crt.sh"), so the cut runs to the end, not to the first stop.
 function smapStory(story) {
-    return String(story || '').replace(/\s*Not checked:[^.]*turned off[^.]*\./, '').trim();
+    return String(story || '').replace(/\s*Not checked:(?=[\s\S]*(?:turned off|--))[\s\S]*$/, '').trim();
 }
 
 function renderSenderMap(data) {
@@ -1448,7 +1563,7 @@ function renderSenderMap(data) {
             // On a phone the panel is below the whole list: take the reader
             // there when they tap, not when the map opens on its own.
             if (e.isTrusted && window.matchMedia('(max-width: 640px)').matches) {
-                detail.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                detail.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
             }
         });
     });
@@ -1460,6 +1575,9 @@ function renderSenderMap(data) {
     // Open on the service that most needs attention, else the first.
     const first = nodes.find(n => n.state === 'risk') || nodes.find(n => n.state === 'missing') || nodes[0];
     if (first) slot.querySelector(`#${first.id}`).click();
+    document.querySelectorAll('#executive-summary [data-smap-jump]').forEach(btn => {
+        btn.addEventListener('click', () => openSenderMapPart(btn.dataset.smapJump));
+    });
     return true;
 }
 
@@ -1552,15 +1670,41 @@ async function retryCt(data, automatic) {
         const i = data.checks.findIndex(c => c.name === CT_NAME);
         if (i !== -1) data.checks[i] = card;
         const old = _ctCardEl();
+        // The swap must not close a card the reader has open, or drop the
+        // keyboard focus that was inside it to the top of the page.
+        const wasOpen = old.classList.contains('expanded');
+        const hadFocus = old.contains(document.activeElement);
         const fresh = createResultCard(card, [...document.querySelectorAll('.result-card')].indexOf(old));
         old.replaceWith(fresh);
+        if (wasOpen) setCardExpanded(fresh, true);
+        if (hadFocus) fresh.querySelector('.result-header').focus({ preventScroll: true });
         refreshStatusCounts(data);
+        // The summary and plan were built before this answer came in.
+        if (card.status === 'warn' || card.status === 'fail') _ctRetryNote(_ctCardEl(), '<p class="ct-retry-text">Checked just now. The summary and plan above were written before this answer. Run the audit again to bring it in.</p>');
+        _ctLateNote(card);
         showToast('Certificate Transparency checked');
         return;
     }
     _ctRetryNote(_ctCardEl(),
         '<p class="ct-retry-text">The certificate logs still did not answer. This says nothing about '
         + 'your certificates.</p><button type="button" class="ct-retry-btn">Try again</button>');
+}
+
+// The headline and the plan were written by the server before the logs
+// answered, and the page cannot rebuild them. When the retried card brings
+// something to act on, the headline box says that neither includes it.
+function _ctLateNote(card) {
+    const slot = document.querySelector('#executive-summary .es-first');
+    if (!slot || !['warn', 'fail'].includes(card.status)) return;
+    let note = slot.querySelector('.ct-late-note');
+    if (!note) {
+        note = document.createElement('p');
+        note.className = 'es-first-note ct-late-note';
+        note.setAttribute('role', 'status');
+        slot.appendChild(note);
+    }
+    note.innerHTML = `The certificate logs answered after this summary and the plan were written, so neither includes the result: ${escapeHtml(card.verdict || card.pill_label || '')}. <button type="button" class="ct-late-open" data-ct-open>Open the Certificate Transparency card</button>`;
+    note.querySelector('[data-ct-open]').addEventListener('click', () => openCard('check-certificate-transparency'));
 }
 
 // The counters, the tab title and each area's status line, from the checks
@@ -2888,7 +3032,7 @@ document.addEventListener('click', function(e) {
     if (!sub) return;
     const input = document.getElementById('domain-input');
     if (input) input.value = sub;
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: scrollBehavior() });
     // Small delay so scroll starts before audit triggers
     setTimeout(() => { runAudit(sub); }, 120);
 });
@@ -3156,7 +3300,7 @@ function renderDmarcTagBreakdown(bd) {
                 body += '<div class="wd-scale">';
                 sec.verdict_scale.forEach(v => {
                     const active = v.status === sec.current_verdict ? ' wd-scale-active' : '';
-                    body += `<span class="wd-scale-item wd-scale-${safeClass(v.color)}${active}">${escapeHtml(v.label)}</span>`;
+                    body += `<span class="wd-scale-item wd-scale-${safeClass(v.color)}${active}"${active ? ' aria-current="true"' : ''}>${escapeHtml(v.label)}</span>`;
                 });
                 body += '</div>';
             }
@@ -3812,10 +3956,13 @@ function planTierParts(rm) {
 
 // "What to do: 1 important, 1 recommended, 5 optional", each count a button
 // that scrolls to its first row.
-function headlineSubline(rm) {
+function headlineSubline(rm, data) {
     const parts = planTierParts(rm);
-    if (!parts.length) return '<span class="es-subline-text">Nothing to fix.</span>';
-    const links = parts.map(p => `<button type="button" class="es-count" data-plan-tier="${p.tier}">${escapeHtml(p.text)}</button>`);
+    // On Who sends as you the map can hold work the plan has no row for.
+    const mapParts = senderMapOpenParts(data);
+    if (!parts.length && !mapParts.length) return '<span class="es-subline-text">Nothing to fix.</span>';
+    const links = parts.map(p => `<button type="button" class="es-count" data-plan-tier="${p.tier}">${escapeHtml(p.text)}</button>`)
+        .concat(mapParts.map(p => `<button type="button" class="es-count" data-smap-jump="${p.jump}">${escapeHtml(p.text)}</button>`));
     return `<span class="es-subline-text">What to do:</span> <span class="es-counts">${links.join('')}</span>`;
 }
 
@@ -3836,7 +3983,7 @@ function _headlineHtml(es, roadmap) {
     // The server says so since #396; an older cached result has no field.
     const hide = typeof es.hide_counts === 'boolean'
         ? es.hide_counts : (unread || /Nothing to fix\.?$/.test(headline));
-    const sub = hide ? '' : headlineSubline(roadmap);
+    const sub = hide ? '' : headlineSubline(roadmap, lastAuditData);
     return `<div class="es-head es-head-${state}">
         ${icon}
         <div class="es-head-text">
@@ -3931,7 +4078,7 @@ function openPlanTier(tier) {
     if (head && head.getAttribute('aria-expanded') !== 'true') head.click();
     const headerH = document.querySelector('.site-header')?.offsetHeight || 0;
     const y = row.getBoundingClientRect().top + window.pageYOffset - headerH - 12;
-    window.scrollTo({ top: y, behavior: 'smooth' });
+    window.scrollTo({ top: y, behavior: scrollBehavior() });
 }
 
 function _priorityRow(item, cards, resilience, optional, dnsHost, open) {
@@ -4127,7 +4274,7 @@ function _rcRow(e, last) {
     const by = e.by ? `<p class="rtc-note">Published by ${escapeHtml(e.by)}, not by you.</p>` : '';
     const notes = (e.notes || []).map(n => `<p class="rtc-note">${escapeHtml(n)}</p>`).join('');
     return `<li class="rtc-row" data-rtc-step="${e.step}">
-        <div class="rtc-head">
+        <div class="rtc-head" tabindex="-1">
             <span class="rtc-step" aria-label="Step ${e.step}">${e.step}</span>
             <span class="rtc-op rtc-op-${escapeHtml(e.op)}">${op}</span>
             <span class="rtc-type">${escapeHtml(e.type)}</span>
@@ -4259,6 +4406,10 @@ function wireStepper(block, data) {
     // 'todo', 'live', 'published' (confirmed by hand), 'skipped', 'not_yet', 'unavailable'
     const state = entries.map(() => 'todo');
     const confirmed = entries.map(() => false);
+    // The blocker sentence last written to each row's result line, so it can
+    // be taken away once its condition is met.
+    const blocked = entries.map(() => '');
+    const busy = entries.map(() => false);
     let current = 0;
     let all = false;
     const done = i => ['live', 'published', 'skipped'].includes(state[i]);
@@ -4287,12 +4438,27 @@ function wireStepper(block, data) {
             if (back) back.hidden = i === 0 || all;
             if (next) next.hidden = all;
             const result = row.querySelector('[data-rtc-result]');
-            if (result && b && state[i] === 'todo') result.textContent = b;
+            if (result && state[i] === 'todo') {
+                if (b) {
+                    result.textContent = b;
+                    blocked[i] = b;
+                } else if (blocked[i]) {
+                    if (result.textContent === blocked[i]) result.textContent = '';
+                    blocked[i] = '';
+                }
+            }
         });
         const doneCount = state.filter((_, i) => done(i)).length;
         progress.textContent = all
             ? `${doneCount} of ${entries.length} steps done.`
             : `Step ${current + 1} of ${entries.length}. ${doneCount} done.`;
+    };
+    // Moving to another step hides the row that held the focused button.
+    // Focus goes to the new step's heading line, not to the top of the page.
+    const focusStep = i => {
+        const head = rows[i].querySelector('.rtc-head');
+        if (head) head.focus({ preventScroll: true });
+        rows[i].scrollIntoView({ block: 'nearest' });
     };
     const say = (i, text, cls) => {
         const r = rows[i].querySelector('[data-rtc-result]');
@@ -4306,17 +4472,21 @@ function wireStepper(block, data) {
         if (confirm) confirm.addEventListener('change', () => { confirmed[i] = confirm.checked; paint(); });
         const check = q('[data-rtc-check]');
         if (check && e.checkable) check.addEventListener('click', async () => {
-            if (blocker(i)) return;
-            check.disabled = true;
+            if (blocker(i) || busy[i]) return;
+            // Not the disabled attribute: a disabled button loses keyboard
+            // focus, and it would not come back when the answer arrives.
+            busy[i] = true;
+            check.setAttribute('aria-disabled', 'true');
             say(i, 'Looking it up now, with no saved answer.', '');
             const res = await checkStep(data.domain, e);
+            busy[i] = false;
+            check.removeAttribute('aria-disabled');
             state[i] = res.state === 'live' ? 'live' : res.state === 'not_yet' ? 'not_yet' : 'unavailable';
             const found = (res.found || []).length
                 ? ` Published now: ${res.found.join(' | ')}` : '';
             say(i, `${res.state === 'live' ? 'Live. ' : res.state === 'not_yet' ? 'Not yet. ' : 'Not checked. '}${res.note || ''}${res.state === 'live' ? '' : found}`,
                 res.state === 'live' ? 'rtc-live' : 'rtc-notyet');
             paint();
-            check.disabled = !!blocker(i);
         });
         const pub = q('[data-rtc-published]');
         if (pub) pub.addEventListener('click', () => {
@@ -4328,13 +4498,13 @@ function wireStepper(block, data) {
         const next = q('[data-rtc-next]');
         if (next) next.addEventListener('click', () => {
             if (!done(i)) return;
-            if (i + 1 < rows.length) { current = i + 1; paint(); rows[current].scrollIntoView({ block: 'nearest' }); }
+            if (i + 1 < rows.length) { current = i + 1; paint(); focusStep(current); }
             else { say(i, 'That was the last step. Run this audit again to see the whole result.', 'rtc-live'); }
         });
         const back = q('[data-rtc-back]');
-        if (back) back.addEventListener('click', () => { if (i > 0) { current = i - 1; paint(); } });
+        if (back) back.addEventListener('click', () => { if (i > 0) { current = i - 1; paint(); focusStep(current); } });
         const skip = q('[data-rtc-skip]');
-        if (skip) skip.addEventListener('click', () => { state[i] = 'skipped'; paint(); if (i + 1 < rows.length) { current = i + 1; paint(); } });
+        if (skip) skip.addEventListener('click', () => { state[i] = 'skipped'; paint(); if (i + 1 < rows.length) { current = i + 1; paint(); focusStep(current); } });
     });
     if (showAll) showAll.addEventListener('click', () => {
         all = !all;
@@ -4929,7 +5099,7 @@ function openCard(id) {
         }
         syncToggleAllLabel();
     }
-    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    target.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
 }
 
 // The technical layer: every check card, the status tiles and Draft
@@ -4999,19 +5169,37 @@ function _initShareDropdown() {
     const old = document.getElementById('share-dropdown');
     if (old) old.remove();
 
+    shareBtn.setAttribute('aria-expanded', 'false');
+    shareBtn.setAttribute('aria-controls', 'share-dropdown');
+
     shareBtn.onclick = (e) => {
         e.stopPropagation();
         let dropdown = document.getElementById('share-dropdown');
         if (dropdown) {
-            dropdown.remove();
+            dropdown._close();
             return;
         }
         dropdown = document.createElement('div');
         dropdown.id = 'share-dropdown';
         dropdown.className = 'share-dropdown';
+        dropdown.setAttribute('role', 'menu');
+        dropdown.setAttribute('aria-label', 'Share these results');
         dropdown.innerHTML = _buildShareDropdownItems();
         shareBtn.parentElement.style.position = 'relative';
         shareBtn.parentElement.appendChild(dropdown);
+        shareBtn.setAttribute('aria-expanded', 'true');
+        // A menu: focus starts on its first item and the arrow keys move
+        // through it, as the role tells a screen reader they will.
+        const items = [...dropdown.querySelectorAll('.share-option')];
+        items[0].focus();
+        dropdown.addEventListener('keydown', (ev) => {
+            const at = items.indexOf(document.activeElement);
+            const to = { ArrowDown: (at + 1) % items.length, ArrowUp: (at - 1 + items.length) % items.length,
+                         Home: 0, End: items.length - 1 }[ev.key];
+            if (to === undefined) return;
+            ev.preventDefault();
+            items[to].focus();
+        });
 
         // Position near the share button
         requestAnimationFrame(() => dropdown.classList.add('open'));
@@ -5042,10 +5230,16 @@ function _initShareDropdown() {
 
         // Close on click outside or Escape
         function removeDropdown() {
+            // Focus that was in the menu goes back to the button that opened
+            // it, not to the top of the page.
+            const refocus = dropdown.contains(document.activeElement);
             dropdown.remove();
+            shareBtn.setAttribute('aria-expanded', 'false');
+            if (refocus) shareBtn.focus();
             document.removeEventListener('click', closeDropdown);
             document.removeEventListener('keydown', closeOnEsc);
         }
+        dropdown._close = removeDropdown;
         const closeDropdown = (ev) => {
             if (!dropdown.contains(ev.target) && ev.target !== shareBtn) {
                 removeDropdown();
@@ -5105,26 +5299,26 @@ function _buildShareSummary(d = lastAuditData) {
 
 function _buildShareDropdownItems() {
     return `
-        <button class="share-option" data-action="copy-link">
+        <button type="button" class="share-option" role="menuitem" data-action="copy-link">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
                 <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
                 <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
             </svg>
             <span class="share-option-label">Copy Link</span>
         </button>
-        <button class="share-option" data-action="copy-summary">
+        <button type="button" class="share-option" role="menuitem" data-action="copy-summary">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
                 <rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>
             </svg>
             <span class="share-option-label">Copy Summary</span>
         </button>
-        <button class="share-option" data-action="linkedin">
+        <button type="button" class="share-option" role="menuitem" data-action="linkedin">
             <svg viewBox="0 0 24 24" fill="currentColor" width="16" height="16">
                 <path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433a2.062 2.062 0 01-2.063-2.065 2.064 2.064 0 112.063 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/>
             </svg>
             <span class="share-option-label">LinkedIn</span>
         </button>
-        <button class="share-option" data-action="twitter">
+        <button type="button" class="share-option" role="menuitem" data-action="twitter">
             <svg viewBox="0 0 24 24" fill="currentColor" width="16" height="16">
                 <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/>
             </svg>
@@ -5484,7 +5678,13 @@ function _renderRecentAudits() {
             const chip = document.createElement('button');
             chip.type = 'button';
             chip.className = 'tag tag-hit';
-            chip.textContent = r.domain;
+            // The label is cut with an ellipsis when the name is wider than
+            // the page, so the whole name is kept where it can still be read.
+            const label = document.createElement('span');
+            label.className = 'recent-chip-label';
+            label.textContent = r.domain;
+            chip.appendChild(label);
+            chip.title = r.domain;
             chip.addEventListener('click', () => {
                 domainInput.value = r.domain;
                 runAudit(r.domain);
@@ -5538,7 +5738,7 @@ function _renderContactNote(failCount, warnCount, unavailableCount, sendsMail) {
 // ============================================================
 
 function _resetAndFocusInput() {
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: scrollBehavior() });
     setTimeout(() => {
         domainInput.value = '';
         domainInput.focus();

@@ -24,8 +24,8 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png">
     <link rel="preload" href="/static/fonts/dm-sans-normal-latin.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="preload" href="/static/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="stylesheet" href="/static/style.css?v=9a3c0aeb4b">
-    <script src="/static/theme.js?v=9a3c0aeb4b"></script>
+    <link rel="stylesheet" href="/static/style.css?v=c1c8522ceb">
+    <script src="/static/theme.js?v=c1c8522ceb"></script>
 </head>
 <body>
     <a href="#main-content" class="skip-to-content">Skip to content</a>
@@ -62,6 +62,7 @@
                 <li>your browser family and operating system family, as one short label like <code>Firefox / Windows</code>. No version numbers, and the full user-agent string your browser sends is not written down.</li>
                 <li>whether the request looks like a bot rather than a person</li>
                 <li>whether it came from the web form, the streaming endpoint, or a PDF download</li>
+                <li>whether the domain publishes an APRF record, as one word: none, published, ignored, or unavailable when the lookup did not finish. It is written only when that check ran, and it describes the domain, not you.</li>
                 <li>whether the answer came from the server's memory rather than a new run: the same audit asked for again within five minutes, or a request that arrived while the same audit was already running</li>
                 <li>a daily visitor token, described below</li>
                 <li>the hostname of the page that linked you here, if your browser sent one. The path and query string are dropped, so a link from a private forum thread records the forum, not the thread.</li>
@@ -85,7 +86,7 @@
         <section class="dbis-section">
             <h2>Your IP address</h2>
             <p>Your IP address is not written to the audit log, and the application does not write it to any other file. It is used two ways, both of them in memory.</p>
-            <p>Rate limiting counts recent requests per IP so that one client cannot flood the service. Each address holds only the timestamps from the last 60 seconds, and the entry is dropped once that window empties.</p>
+            <p>Rate limiting counts recent requests per IP so that one client cannot flood the service. There are three counts: one for audits, PDF downloads and certificate log retries, one for the checks of a single record in the plan, and one for the notes the APRF Report Reader and Header Decoder send. The first two count your requests from the last 60 seconds, the third from the last hour. Once a minute the server deletes every request time that has fallen outside its window, and every address with none left, so your address is gone from memory within two minutes of your last audit, and within an hour and a minute of your last use of either tool. A restart clears all three.</p>
             <p>The daily visitor token is a truncated SHA-256 hash of your IP address, your user agent, today's date, and a random value the server generates when it starts. That random value is not written anywhere and does not survive a restart, so the token cannot be turned back into an address. Because the date is part of the hash, the same visitor hashes to something different tomorrow. It exists so usage counts can tell one heavy user from twenty light ones inside a single day, and it deliberately cannot follow anyone across days.</p>
             <p>The web server in front of the application keeps an access log of each page and audit request: the time, the method, the path, the status code, the size of the response, and how long it took. It leaves out your IP address and your user agent.</p>
             <p>When the web server hits an error on a request, such as a file that does not exist, it writes a line to its error log that includes your IP address after the word <code>client</code>, and those lines are kept for 14 days.</p>
@@ -140,7 +141,7 @@
         <section class="dbis-section">
             <h2>Changes</h2>
             <p>This page describes the tool as it works today. When the tool changes, this page changes with it.</p>
-            <p><strong>Last updated:</strong> 9 November 2026</p>
+            <p><strong>Last updated:</strong> 13 December 2026</p>
         </section>
     </main>
     <footer class="site-footer">

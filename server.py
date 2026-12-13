@@ -4,6 +4,9 @@ DNS Security Auditor - FastAPI Server
 GET  /api/audit?domain=example.com   -- run full audit (JSON)
 GET  /api/audit/stream?domain=...    -- audit progress (SSE)
 GET  /api/audit/{domain}/pdf         -- download PDF report
+GET  /api/ct?domain=...              -- the Certificate Transparency card, asked again
+GET  /api/step-check?domain=...      -- is one change-set record live (keeps nothing)
+POST /api/usage                      -- usage notes from the two sister tools
 GET  /api/health                     -- health check (DNS resolution, running commit)
 GET  /                               -- serve frontend
 GET  /static/*                       -- serve static assets
@@ -17,6 +20,7 @@ Usage:
 """
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import json
@@ -512,7 +516,18 @@ _init_sentry()
 # App
 # ============================================================
 
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    """Run the per-IP table sweep for as long as the process serves."""
+    sweeper = asyncio.create_task(_sweep_ip_tables_forever())
+    try:
+        yield
+    finally:
+        sweeper.cancel()
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     title="dns-audit.com",
     description=(
         "Comprehensive DNS and email security auditing API. "
@@ -617,6 +632,11 @@ app.add_middleware(HeadAsGetMiddleware)
 
 _rate_limits: dict = defaultdict(list)
 _rate_lock = threading.Lock()
+# Step checks count against their own allowance, same window. Walking a change
+# set is one uncached lookup per step, and drawing those from the audit
+# allowance used it up before the re-audit and the PDF the plan ends on.
+_step_limits: dict = defaultdict(list)
+STEP_CHECK_RATE_MAX = 30
 _RATE_LIMIT_MAX_IPS = RATE_LIMIT_MAX_IPS
 
 _active_audits = 0
@@ -722,42 +742,54 @@ def _get_client_ip(request: Request) -> str:
 
 def _check_rate_limit(client_ip: str) -> bool:
     """Return True if the request is allowed, False if rate-limited."""
+    return _rate_allowed(_rate_limits, client_ip, RATE_LIMIT_MAX)
+
+
+def _rate_allowed(table: dict, client_ip: str, limit: int) -> bool:
+    """One request against one per-IP table. An address with nothing left
+    inside the window is removed by _sweep_ip_tables, not only when that
+    address calls again."""
     now = time.time()
     with _rate_lock:
         # Evict stale entries if dict grows too large
-        if len(_rate_limits) > _RATE_LIMIT_MAX_IPS:
+        if len(table) > _RATE_LIMIT_MAX_IPS:
             stale = [
-                ip for ip, ts_list in _rate_limits.items()
+                ip for ip, ts_list in table.items()
                 if not ts_list or now - ts_list[-1] > RATE_LIMIT_WINDOW
             ]
             for ip in stale:
-                _rate_limits.pop(ip, None)
+                table.pop(ip, None)
             # If still too large, drop the half with the oldest last-seen timestamps
-            if len(_rate_limits) > _RATE_LIMIT_MAX_IPS:
+            if len(table) > _RATE_LIMIT_MAX_IPS:
                 sorted_ips = sorted(
-                    _rate_limits.items(),
+                    table.items(),
                     key=lambda kv: max(kv[1]) if kv[1] else 0,
                 )
-                drop_count = len(_rate_limits) // 2
+                drop_count = len(table) // 2
                 for ip, _ in sorted_ips[:drop_count]:
-                    _rate_limits.pop(ip, None)
+                    table.pop(ip, None)
 
         # Prune old timestamps
         timestamps = [
-            ts for ts in _rate_limits[client_ip]
+            ts for ts in table[client_ip]
             if now - ts < RATE_LIMIT_WINDOW
         ]
         if not timestamps:
             # Clean up empty entries instead of keeping them
-            _rate_limits.pop(client_ip, None)
-            _rate_limits[client_ip] = [now]
+            table.pop(client_ip, None)
+            table[client_ip] = [now]
             return True
-        if len(timestamps) >= RATE_LIMIT_MAX:
-            _rate_limits[client_ip] = timestamps
+        if len(timestamps) >= limit:
+            table[client_ip] = timestamps
             return False
         timestamps.append(now)
-        _rate_limits[client_ip] = timestamps
+        table[client_ip] = timestamps
     return True
+
+
+def _step_check_allowed(client_ip: str) -> bool:
+    """The step check's own allowance, so it never spends the audit's."""
+    return _rate_allowed(_step_limits, client_ip, STEP_CHECK_RATE_MAX)
 
 
 # ============================================================
@@ -767,11 +799,42 @@ def _check_rate_limit(client_ip: str) -> bool:
 _cache: dict = {}
 _cache_lock = threading.Lock()
 
+# One number for two rules. A result whose essential lookups did not complete
+# is kept this long, not CACHE_TTL, so "Run the audit again" is not answered
+# with the same Not checked cards for five minutes. And a rerun the visitor
+# asks for (fresh=1) gets a new audit once the cached result is this old.
+# Younger than this, the cached result is served and marked cached, so the
+# flag cannot be used to audit one domain over and over; every such request
+# still spends a rate limit slot and takes a concurrency slot like any other.
+CACHE_SHORT_TTL = 30
 
-def _get_cached(cache_key: str) -> Optional[dict]:
+# The cards the summary is built on. One of these Not checked means the
+# result says little; an optional lookup that did not answer (Certificate
+# Transparency is the usual one) does not shorten the cache.
+_ESSENTIAL_CARDS = {"DMARC", "SPF", "DKIM", "MX Records", "Nameservers"}
+
+
+def _result_is_incomplete(result: dict) -> bool:
+    # "not_enumerable" is DKIM with no selector found: the lookups finished
+    # and a rerun would say the same, so it is not incomplete.
+    return any(c.get("name") in _ESSENTIAL_CARDS and c.get("status") == "unavailable"
+               and c.get("unavailable_kind") != "not_enumerable"
+               for c in result.get("checks") or [])
+
+
+def _get_cached(cache_key: str, fresh: bool = False) -> Optional[dict]:
+    """The cached result, or None.
+
+    fresh is the visitor asking for a rerun: an entry at least
+    CACHE_SHORT_TTL old is passed over (and left for other readers until the
+    new result replaces it), a younger one is served.
+    """
     with _cache_lock:
         entry = _cache.get(cache_key)
-        if entry and (time.time() - entry["ts"]) < CACHE_TTL:
+        age = time.time() - entry["ts"] if entry else 0
+        if entry and age < entry.get("ttl", CACHE_TTL):
+            if fresh and age >= CACHE_SHORT_TTL:
+                return None
             return entry["data"]
         # Expired -- clean up
         if entry:
@@ -779,9 +842,31 @@ def _get_cached(cache_key: str) -> Optional[dict]:
     return None
 
 
-def _set_cached(cache_key: str, data: dict):
+def _store_result(cache_key: str, result: dict) -> None:
+    """Cache a finished audit. An error is never cached (it may be
+    transient), and an incomplete result only briefly."""
+    if not isinstance(result, dict) or result.get("error"):
+        return
+    _set_cached(cache_key, result,
+                ttl=CACHE_SHORT_TTL if _result_is_incomplete(result) else CACHE_TTL)
+
+
+def _drop_cached_ct_unavailable(domain: str) -> None:
+    """Forget this domain's cached audits whose Certificate Transparency card
+    is Not checked. Called once a retry has an answer, so a reload and the
+    PDF run again (the answer is in the engine's CT cache) and agree with
+    the page, summary and plan included."""
     with _cache_lock:
-        _cache[cache_key] = {"data": data, "ts": time.time()}
+        for key in [k for k in _cache if k.startswith(domain + ":")]:
+            checks = _cache[key]["data"].get("checks") or []
+            if any(c.get("name") == "Certificate Transparency"
+                   and c.get("status") == "unavailable" for c in checks):
+                del _cache[key]
+
+
+def _set_cached(cache_key: str, data: dict, ttl: int = CACHE_TTL):
+    with _cache_lock:
+        _cache[cache_key] = {"data": data, "ts": time.time(), "ttl": ttl}
         # Evict oldest entries if cache grows too large
         if len(_cache) > CACHE_MAX_SIZE:
             oldest_keys = sorted(_cache, key=lambda k: _cache[k]["ts"])[:100]
@@ -919,6 +1004,7 @@ async def audit_domain(
     domain: str = Query(..., description="Domain to audit (e.g., example.com)"),
     selector: Optional[str] = Query(None, description="DKIM selector (e.g., google, s1)"),
     scope: Optional[str] = Query(None, description="Audit scope: deliverability, senders, email_security, complete (legacy keys still accepted)"),
+    fresh: bool = Query(False, description="Ask for a new run rather than the cached result. Honoured once the cached result is 30 seconds old."),
 ):
     """
     Run a comprehensive DNS and email security audit.
@@ -950,8 +1036,9 @@ async def audit_domain(
 
     cache_key = f"{domain}:{selector or ''}:{scope or 'complete'}"
 
-    # Check cache (always; nocache removed from public API to prevent abuse)
-    cached = _get_cached(cache_key)
+    # Check cache. fresh=1 passes over an entry only once it is
+    # CACHE_SHORT_TTL old; see the comment on that constant.
+    cached = _get_cached(cache_key, fresh=fresh)
     if cached:
         log.info("Cache hit: %s (rid=%s)", domain, request_id)
         # No audit ran, so the line says cached and carries no aprf: an
@@ -1083,9 +1170,8 @@ async def audit_domain(
                    status=log_status, error=log_error,
                    aprf=_aprf_log_state(result))
 
-        # Cache result (skip caching errors -- they may be transient)
-        if "error" not in result:
-            _set_cached(cache_key, result)
+        # Cache result (errors are skipped, an incomplete result is kept briefly)
+        _store_result(cache_key, result)
 
         result["request_id"] = request_id
         _payload = result
@@ -1106,6 +1192,7 @@ async def audit_stream(
     domain: str = Query(..., description="Domain to audit"),
     selector: Optional[str] = Query(None, description="DKIM selector"),
     scope: Optional[str] = Query(None, description="Audit scope: deliverability, senders, email_security, complete (legacy keys still accepted)"),
+    fresh: bool = Query(False, description="Ask for a new run rather than the cached result. Honoured once the cached result is 30 seconds old."),
 ):
     """Stream audit progress via Server-Sent Events."""
     global _active_audits
@@ -1138,7 +1225,7 @@ async def audit_stream(
     cache_key = f"{domain}:{selector or ''}:{scope or 'complete'}"
 
     # Check cache -- if cached, send result immediately
-    cached = _get_cached(cache_key)
+    cached = _get_cached(cache_key, fresh=fresh)
     if cached:
         log.info("SSE cache hit: %s (rid=%s)", domain, request_id)
         log_status, log_error = _audit_status(cached)
@@ -1315,9 +1402,8 @@ async def audit_stream(
 
                     if "_done" in msg:
                         result = msg["_result"]
-                        # Skip caching errors -- they may be transient
-                        if "error" not in result:
-                            _set_cached(cache_key, result)
+                        # Errors are skipped, an incomplete result is kept briefly
+                        _store_result(cache_key, result)
                         elapsed = round(time.time() - sse_start_time, 2)
                         log.info("SSE audit complete: %s -- %.2fs",
                                  domain, elapsed)
@@ -1394,7 +1480,10 @@ async def ct_retry(request: Request, domain: str = Query(..., description="Domai
     domain = _validate_domain(domain)
     # Bounded by the lookups' own timeouts: crt.sh (3 s + 5 s), then Cert
     # Spotter (3 s + 4 s).
-    return await anyio.to_thread.run_sync(retry_ct_card, domain)
+    card = await anyio.to_thread.run_sync(retry_ct_card, domain)
+    if card.get("status") != "unavailable":
+        _drop_cached_ct_unavailable(domain)
+    return card
 
 
 @app.get("/api/step-check", tags=["Audit"])
@@ -1412,10 +1501,11 @@ async def step_check_endpoint(
     The results page calls this after the owner publishes a step. It does its
     own lookup on a resolver with no cache (not the audit cache, not the
     shared DNS answer cache), reads one name, and keeps nothing: no cache
-    entry, no audit-log line. Rate limited with /api/audit.
+    entry, no audit-log line. Rate limited by itself (STEP_CHECK_RATE_MAX
+    per IP per window), apart from /api/audit.
     """
     client_ip = _get_client_ip(request)
-    if not _check_rate_limit(client_ip):
+    if not _step_check_allowed(client_ip):
         return JSONResponse(
             status_code=429,
             content={"detail": "Rate limit exceeded. Please wait a minute before trying again."},
@@ -1435,6 +1525,24 @@ async def step_check_endpoint(
         raise HTTPException(status_code=400, detail=str(e))
     # A check answers for this moment only. No cache in front of it may keep it.
     return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+def _pdf_error_response(data: dict) -> Response:
+    """The PDF endpoint's answer when there is no audit to render.
+
+    One mapping for every way the audit can arrive (run here, joined in
+    flight): a domain that does not exist is the request's problem, 400.
+    Everything else (the audit crashed or timed out, the server was busy,
+    DNS did not answer) is not, and says so with 503 and Retry-After.
+    """
+    code = data.get("error")
+    message = data.get("error_message") or "Audit could not complete. Please try again."
+    if code == "domain_not_found":
+        return Response(content=message, status_code=400, media_type="text/plain")
+    return Response(
+        content=message, status_code=503, media_type="text/plain",
+        headers={"Retry-After": "5" if code == "server_busy" else "60"},
+    )
 
 
 @app.get("/api/audit/{domain}/pdf", tags=["Audit"])
@@ -1551,11 +1659,7 @@ async def audit_pdf(
                            len(data.get("checks", [])), source="pdf",
                            status=log_status, error=log_error, cached=True)
                 if data.get("error"):
-                    return Response(
-                        content=data.get("error_message", "Audit failed"),
-                        status_code=400,
-                        media_type="text/plain",
-                    )
+                    return _pdf_error_response(data)
             else:
                 start = time.time()
                 # Same budget as /api/audit. Without it a slow domain requested
@@ -1570,23 +1674,19 @@ async def audit_pdf(
                     log.error("PDF audit failed for %s: %s", domain, str(e)[:200], exc_info=True)
                     _log_audit(request, domain, scope, round(time.time() - start, 2), 0,
                                source="pdf", status="error", error="server_error")
-                    raise HTTPException(status_code=500, detail="Audit failed: cannot generate PDF")
+                    return _pdf_error_response({"error": "server_error"})
                 elapsed = round(time.time() - start, 2)
                 log.info("PDF audit complete: %s -- %.2fs", domain, elapsed)
                 log_status, log_error = _audit_status(data)
                 _log_audit(request, domain, scope, elapsed, len(data.get("checks", [])),
                            source="pdf", status=log_status, error=log_error,
                            aprf=_aprf_log_state(data))
-                _set_cached(cache_key, data)
+                _store_result(cache_key, data)
                 _pdf_payload = data
 
         # Check for audit errors
         if data.get("error"):
-            return Response(
-                content=data.get("error_message", "Audit failed"),
-                status_code=400,
-                media_type="text/plain",
-            )
+            return _pdf_error_response(data)
 
         # Generate PDF (offloaded -- rendering is CPU-bound synchronous work)
         try:
@@ -1687,6 +1787,7 @@ _USAGE_PER_HOUR = 120
 # Visit notes count against their own allowance, so they cannot use up the
 # slots a read note needs.
 _USAGE_VISITS_PER_HOUR = 60
+_USAGE_WINDOW = 3600
 _usage_hits: dict = defaultdict(list)
 _usage_lock = threading.Lock()
 
@@ -1698,13 +1799,49 @@ def _usage_allowed(client_ip: str, visit: bool = False) -> bool:
     with _usage_lock:
         if len(_usage_hits) > _RATE_LIMIT_MAX_IPS:
             _usage_hits.clear()
-        hits = [t for t in _usage_hits[key] if now - t < 3600]
+        hits = [t for t in _usage_hits[key] if now - t < _USAGE_WINDOW]
         if len(hits) >= limit:
             _usage_hits[key] = hits
             return False
         hits.append(now)
         _usage_hits[key] = hits
         return True
+
+
+# How often the per-IP tables are swept. The privacy page gives this number.
+_IP_SWEEP_INTERVAL = 60
+
+
+def _sweep_ip_tables(now: Optional[float] = None) -> None:
+    """Delete every request time that has fallen outside its window, and
+    every address with none left, from all three per-IP tables. Without this
+    an address stayed in memory until it called again or the process
+    restarted, and the privacy page said otherwise."""
+    if now is None:
+        now = time.time()
+    with _rate_lock:
+        for table in (_rate_limits, _step_limits):
+            _sweep_table(table, now, RATE_LIMIT_WINDOW)
+    with _usage_lock:
+        _sweep_table(_usage_hits, now, _USAGE_WINDOW)
+
+
+def _sweep_table(table: dict, now: float, window: int) -> None:
+    for key in list(table):
+        kept = [t for t in table[key] if now - t < window]
+        if kept:
+            table[key] = kept
+        else:
+            del table[key]
+
+
+async def _sweep_ip_tables_forever() -> None:
+    while True:
+        await asyncio.sleep(_IP_SWEEP_INTERVAL)
+        try:
+            _sweep_ip_tables()
+        except Exception as e:
+            log.warning("Per-IP table sweep failed: %s", e)
 
 
 def _usage_entry(note: dict) -> Optional[dict]:

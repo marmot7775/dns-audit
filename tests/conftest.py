@@ -447,6 +447,17 @@ def reset_health_cache():
     yield
 
 
+@pytest.fixture(autouse=True)
+def reset_step_check_allowance():
+    """Empty the step check's per-IP table between tests. Every TestClient
+    is one address, and tests that switch the audit limiter off do not
+    reach this one."""
+    server = sys.modules.get("server")
+    if server is not None:
+        server._step_limits.clear()
+    yield
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", "allow_network: test binds or connects a real socket on purpose"

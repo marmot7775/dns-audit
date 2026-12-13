@@ -42,6 +42,10 @@ CARD_ORDER = [
 DEFAULT_BASE = "https://dns-audit.com"
 
 
+class AuditFailed(Exception):
+    """The server answered, but not with an audit."""
+
+
 def audit(base, domain, scope, timeout):
     # requests rather than urllib.request: bandit's B310 flags urlopen because
     # it honours file:// and other schemes. Nothing untrusted reaches this URL,
@@ -55,7 +59,16 @@ def audit(base, domain, scope, timeout):
         timeout=timeout,
     )
     resp.raise_for_status()
-    return resp.json()
+    result = resp.json()
+    # The API answers 200 for an audit that did not happen: a crash, a
+    # timeout or a refused domain comes back as an error code and no checks.
+    if not isinstance(result, dict):
+        raise AuditFailed("unexpected response")
+    if result.get("error"):
+        raise AuditFailed(str(result["error"]))
+    if not result.get("checks"):
+        raise AuditFailed("no checks returned")
+    return result
 
 
 def main():
@@ -73,7 +86,7 @@ def main():
         print(f"\n{domain}")
         try:
             result = audit(args.base, domain, args.scope, args.timeout)
-        except (requests.RequestException, OSError, json.JSONDecodeError) as e:
+        except (requests.RequestException, OSError, json.JSONDecodeError, AuditFailed) as e:
             print(f"  !! audit failed: {type(e).__name__}: {str(e)[:80]}")
             failed = True
             continue

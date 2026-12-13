@@ -821,6 +821,32 @@ def check_mta_sts(domain: str) -> Dict[str, Any]:
 _TLSRPT_VALID_TAGS = {"v", "rua"}
 
 
+def _tls_rpt_uri_problem(uri: str) -> Optional[Tuple[str, str, str]]:
+    """Why one rua URI cannot take a report, as (issue, explanation, fix),
+    or None when it can. The card counts only the URIs this passes."""
+    uri_lower = uri.lower()
+    if uri_lower.startswith("mailto:"):
+        email = uri[7:].split("?", 1)[0]
+        local, _, host = email.partition("@")
+        if (not local or not host or "@" in host
+                # An address with a space or an empty label (a..b, a leading
+                # or trailing dot) is not one mail can be delivered to.
+                or any(c.isspace() for c in email)
+                or any(not label for label in host.split("."))):
+            return (f"Invalid email in rua: '{uri}'",
+                    "Must contain a valid email.", "Fix the email format.")
+        return None
+    if uri_lower.startswith("https:"):
+        # urlparse raises ValueError on input like "https://[bad",
+        # which used to escape the check as an Error card.
+        if not _parses_as_url(uri) or not urlparse(uri).netloc or any(c.isspace() for c in uri):
+            return (f"Invalid HTTPS URI: '{uri}'",
+                    "Must be a valid URL.", "Fix the URL format.")
+        return None
+    return (f"Invalid rua URI scheme: '{uri}'",
+            "Must use mailto: or https:.", "Use mailto: or https:// format.")
+
+
 def _validate_tls_rpt_record(record: str, domain: str = "") -> Tuple[Dict[str, str], List[Dict]]:
     issues = []
     tags = {}
@@ -860,24 +886,17 @@ def _validate_tls_rpt_record(record: str, domain: str = "") -> Tuple[Dict[str, s
             f"Add rua=mailto:tls-reports@{_dom}"))
     else:
         uris = [u.strip() for u in tags["rua"].split(",") if u.strip()]
+        if not uris:
+            # RFC 8460 section 3: tlsrpt-rua = "rua=" tlsrpt-uri *("," tlsrpt-uri),
+            # so at least one URI. An empty value can deliver no report.
+            issues.append(_make_issue("error", "rua lists no destination",
+                "The rua tag is empty. RFC 8460 section 3 requires at least one "
+                "mailto: or https: address in it, so no report can be sent.", "",
+                f"Add a destination: rua=mailto:tls-reports@{_dom}"))
         for uri in uris:
-            uri_lower = uri.lower()
-            if uri_lower.startswith("mailto:"):
-                email = uri[7:]
-                local, _, host = email.partition("@")
-                if not local or not host or "@" in host:
-                    issues.append(_make_issue("error", f"Invalid email in rua: '{uri}'",
-                        "Must contain a valid email.", "", "Fix the email format."))
-            elif uri_lower.startswith("https:"):
-                # urlparse raises ValueError on input like "https://[bad",
-                # which used to escape the check as an Error card.
-                if not _parses_as_url(uri) or not urlparse(uri).netloc:
-                    issues.append(_make_issue("error", f"Invalid HTTPS URI: '{uri}'",
-                        "Must be a valid URL.", "", "Fix the URL format."))
-            else:
-                issues.append(_make_issue("error", f"Invalid rua URI scheme: '{uri}'",
-                    "Must use mailto: or https:.", "",
-                    "Use mailto: or https:// format."))
+            problem = _tls_rpt_uri_problem(uri)
+            if problem:
+                issues.append(_make_issue("error", problem[0], problem[1], "", problem[2]))
 
     return tags, issues
 
@@ -959,12 +978,19 @@ def check_tls_rpt(domain: str) -> Dict[str, Any]:
 
     record = rpt_records[0]
     result["record"] = record
+    if len(rpt_records) > 1:
+        # Every record, for change tracking: which one answers first varies.
+        result["multiple_records"] = list(rpt_records)
     tags, tag_issues = _validate_tls_rpt_record(record, domain)
     result["tags"] = tags
     result["issues"].extend(tag_issues)
 
     if "rua" in tags:
-        result["report_destinations"] = [u.strip() for u in tags["rua"].split(",") if u.strip()]
+        # Only the destinations a report can reach: one the validation above
+        # rejected is not somewhere reports go.
+        _uris = [u.strip() for u in tags["rua"].split(",") if u.strip()]
+        result["report_destinations"] = [u for u in _uris if not _tls_rpt_uri_problem(u)]
+        result["invalid_destinations"] = [u for u in _uris if _tls_rpt_uri_problem(u)]
 
     # MTA-STS synergy check
     mta_sts_txt = _lookup_txt(f"_mta-sts.{domain}")
@@ -1088,7 +1114,15 @@ def _parse_dmarc_tag(record: str, tag: str) -> Optional[str]:
 def check_bimi(domain: str, dmarc_enforcing_override: Optional[bool] = None,
                 dmarc_found_override: Optional[bool] = None,
                 dmarc_pct_override: Optional[int] = None,
-                dmarc_policy_override: Optional[str] = None) -> Dict[str, Any]:
+                dmarc_policy_override: Optional[str] = None,
+                org_domain: Optional[str] = None,
+                dmarc_blockers_override: Optional[List[Tuple[str, str, str]]] = None,
+                ) -> Dict[str, Any]:
+    """org_domain: the organizational domain, queried for a record when the
+    domain itself publishes none (BIMI draft section 7.2 step 6).
+    dmarc_blockers_override: (record owner, tag, value) for each DMARC tag on
+    the author or organizational domain record that rules BIMI out under
+    section 7.1 steps 7 to 9 and that the other overrides do not carry."""
     result: Dict[str, Any] = {
         "check": "BIMI", "domain": domain,
         "record": None, "records_found": 0, "tags": {},
@@ -1120,6 +1154,26 @@ def check_bimi(domain: str, dmarc_enforcing_override: Optional[bool] = None,
     # not assessed at all. The literal carries no %s prefix, so unlike DMARC,
     # MTA-STS and TLS-RPT the value stays case insensitive per RFC 7405 S2.
     bimi_records = [r for r in all_txt if is_bimi_version_tag(r)]
+
+    # BIMI draft section 7.2 step 6: with no record at the author domain the
+    # client queries the same selector at the organizational domain.
+    _org = (org_domain or "").lower().rstrip(".")
+    if not bimi_records and _org and _org != domain.lower().rstrip("."):
+        org_name = f"default._bimi.{_org}"
+        try:
+            org_txt = _lookup_txt(org_name, raise_on_failure=True)
+        except LookupFailed:
+            result["status"] = "unavailable"
+            result["unavailable_reason"] = "dns_lookup_failed"
+            result["lookup_target"] = org_name
+            return result
+        bimi_records = [r for r in org_txt if is_bimi_version_tag(r)]
+        if bimi_records:
+            result["inherited_from"] = _org
+            result["issues"].append(_make_issue(
+                "info", f"BIMI record inherited from {_org}",
+                f"No BIMI record at default._bimi.{domain}, so receivers use the one at "
+                f"{org_name}, the organizational domain.", "", ""))
 
     if not bimi_records:
         result["status"] = "info"
@@ -1188,7 +1242,14 @@ def check_bimi(domain: str, dmarc_enforcing_override: Optional[bool] = None,
                         dmarc_pct = 100
                 break
 
-    if not dmarc_found:
+    # BIMI draft sections 4.3.1 and 7.5: a record with an empty l= and a= is
+    # an explicit refusal to take part. It asks for no logo, so no DMARC
+    # policy is a prerequisite for it.
+    result["declined"] = not result["logo_url"] and not result["vmc_url"]
+
+    if result["declined"]:
+        pass
+    elif not dmarc_found:
         result["issues"].append(_make_issue(
             "error", "BIMI requires DMARC, but no DMARC record found",
             "Email clients require DMARC enforcement before displaying BIMI logos.",
@@ -1214,6 +1275,32 @@ def check_bimi(domain: str, dmarc_enforcing_override: Optional[bool] = None,
             "Most mailbox providers won't display your logo while pct is below 100.",
             "Remove the pct tag or set pct=100.",
         ))
+
+    # BIMI draft section 7.1 steps 7 to 9 read two records, the author
+    # domain's and the organizational domain's: p=none or sp=none on either,
+    # or a pct below 100, and no receiver may show the logo.
+    if dmarc_found and not result["declined"]:
+        for owner, tag, value in dmarc_blockers_override or []:
+            shown = f"{tag}={value}"
+            if tag == "pct":
+                why = ("BIMI requires the policy applied to all mail: pct absent or pct=100 "
+                       "(BIMI draft section 7.1).")
+                fix = f"Remove the pct tag from the DMARC record at _dmarc.{owner}, or set pct=100."
+            elif tag == "sp":
+                why = ("A subdomain policy of none on the domain's own DMARC record or its "
+                       "organizational domain's rules BIMI out (BIMI draft section 7.1).")
+                fix = (f"Set sp=quarantine or sp=reject in the DMARC record at _dmarc.{owner}, "
+                       "or remove the sp tag so subdomains follow p.")
+            else:
+                why = ("BIMI requires p=quarantine or p=reject on both the domain's own DMARC "
+                       "record and its organizational domain's (BIMI draft section 7.1).")
+                fix = f"Move the DMARC record at _dmarc.{owner} to p=quarantine or p=reject."
+            result["issues"].append(_make_issue(
+                "warning", f"DMARC {shown} at {owner} disqualifies BIMI",
+                f"The DMARC record at _dmarc.{owner} has {shown}. {why}",
+                "Mailbox providers that follow the BIMI draft will not display the logo.",
+                fix,
+            ))
 
     # Logo accessibility and SVG validation
     result["svg_validated"] = None

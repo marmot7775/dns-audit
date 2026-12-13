@@ -221,7 +221,9 @@ def _ct_raw_with_a_mismatch():
     later = "2030-01-01T00:00:00"
     rows = [{
         "serial_number": "01",
-        "issuer_name": "C=US, O=Acme, CN=Acme R1",
+        # A CA the comparison knows and the record does not name: an issuer
+        # it cannot place is reported as not matched, never as a mismatch.
+        "issuer_name": "C=US, O=GoDaddy.com, Inc., CN=Go Daddy Secure Certificate Authority - G2",
         "common_name": f"www.{DOMAIN}",
         "name_value": f"www.{DOMAIN}",
         "not_before": "2026-01-01T00:00:00",
@@ -254,14 +256,14 @@ def test_the_ct_card_prints_the_caa_mismatch_once_in_the_engines_words():
 
     card = transform_ct(raw, DOMAIN)
     texts = [d["text"] for d in card["details"]]
-    mismatch = [t for t in texts if "Acme R1" in t and "CAA" in t]
+    mismatch = [t for t in texts if "Go Daddy Secure Certificate Authority - G2" in t and "CAA" in t]
     assert len(mismatch) == 1, mismatch
-    assert mismatch[0].startswith("CT logs show certificates issued by Acme R1"), mismatch[0]
+    assert mismatch[0].startswith("CT logs show certificates issued by Go Daddy Secure Certificate Authority - G2"), mismatch[0]
     assert "CAA only allows: digicert.com" in mismatch[0]
     assert not any(t.startswith("CAA allows [") for t in texts), texts
 
 
 def test_the_caa_mismatch_fix_text_is_unchanged():
     card = transform_ct(_ct_raw_with_a_mismatch(), DOMAIN)
-    assert "Acme R1" in card["fix"]
+    assert "Go Daddy Secure Certificate Authority - G2" in card["fix"]
     assert "add them to your CAA record" in card["fix"]

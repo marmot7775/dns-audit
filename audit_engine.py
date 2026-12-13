@@ -130,6 +130,31 @@ def _is_private_ip(ip_str: str) -> bool:
     except ValueError:
         return True  # Reject unparseable IPs
 
+# Address space no resolver on the public internet can reach a nameserver
+# in: private use (RFC 1918), loopback, link-local, shared address space
+# (RFC 6598), "this network", and for IPv6 unique local, link-local, loopback
+# and unspecified. The documentation ranges of RFC 5737 and RFC 3849 are left
+# out on purpose: they never appear in a working zone, and this project's
+# test zones are written in them.
+_NS_UNROUTABLE_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+    "169.254.0.0/16", "100.64.0.0/10", "0.0.0.0/8",
+    "fc00::/7", "fe80::/10", "::1/128", "::/128",
+))
+
+
+def _ns_address_unroutable(ip_str: str) -> bool:
+    """True when a nameserver address cannot be reached from the internet."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return any(addr.version == net.version and addr in net for net in _NS_UNROUTABLE_NETWORKS)
+
+
 from checks_extra import check_mta_sts, check_tls_rpt, check_bimi
 from mx_check import check_mx
 import spf_syntax
@@ -389,7 +414,7 @@ def _should_include(check_key, scope_set):
 # Backed by the shared plain answer cache. A single complete audit used to
 # re-issue about 35 identical queries because nothing anywhere cached.
 from dns_tools import get_resolver as _get_resolver, lookup_ttl as _lookup_ttl
-from dns_hosts import dns_host_block, lookup_ns
+from dns_hosts import dns_host_block, lookup_zone
 
 
 def _get_dnssec_resolver(timeout: float = 8.0):
@@ -873,6 +898,61 @@ def _enrich_dmarc_inheritance(
         raw_dmarc["applied_tag"] = "sp" if sp else "p"
         raw_dmarc["inheritance_method"] = "psl"
         _recover_inherited_policy(raw_dmarc)
+
+
+def _bimi_dmarc_blockers(domain: str, raw_dmarc: Dict[str, Any],
+                         tree_walk_result: Optional[Dict], org_domain: str) -> List[Tuple[str, str, str]]:
+    """DMARC tags that rule BIMI out, as (record owner, tag, value).
+
+    BIMI draft section 7.1 steps 7 to 9 read the record of the author domain
+    and the record of its organizational domain: p=none or sp=none on either
+    one stops BIMI, and so does a pct below 100. The BIMI check is already
+    told the policy that applies to this name and this name's own pct, and
+    reports those itself, so they are left out here.
+    """
+    name = (domain or "").lower().rstrip(".")
+    org = (org_domain or "").lower().rstrip(".")
+    # (owner, record, the tag whose value is the policy already reported)
+    records: List[Tuple[str, str, Optional[str]]] = []
+    own = raw_dmarc.get("record")
+    if own:
+        records.append((name, own, "p"))
+    elif raw_dmarc.get("inherited_record") and raw_dmarc.get("inherited_from"):
+        records.append((str(raw_dmarc["inherited_from"]).lower().rstrip("."),
+                        raw_dmarc["inherited_record"], raw_dmarc.get("applied_tag") or "p"))
+    if org and org not in [r[0] for r in records]:
+        org_record = None
+        for step in (tree_walk_result or {}).get("steps") or []:
+            if (step.get("domain") or "").lower().rstrip(".") == org and step.get("record"):
+                org_record = step["record"]
+                break
+        else:
+            found = [r for r in _lookup_txt(f"_dmarc.{org}") if is_dmarc_version_tag(r)]
+            if len(found) == 1:
+                org_record = found[0]
+        if org_record:
+            records.append((org, org_record, None))
+
+    blockers: List[Tuple[str, str, str]] = []
+    for owner, record, reported in records:
+        tags = {}
+        for part in str(record).split(";"):
+            key, sep, value = part.partition("=")
+            if sep:
+                tags.setdefault(key.strip().lower(), value.strip().lower())
+        p, sp = tags.get("p"), tags.get("sp")
+        if p == "none" and reported != "p":
+            blockers.append((owner, "p", "none"))
+        if sp == "none" and reported != "sp":
+            blockers.append((owner, "sp", "none"))
+        if p in ("quarantine", "reject") and not (owner == name and own):
+            try:
+                pct = int(tags["pct"])
+            except (KeyError, ValueError):
+                pct = 100
+            if pct < 100:
+                blockers.append((owner, "pct", str(pct)))
+    return blockers
 
 
 # ============================================================
@@ -3767,6 +3847,13 @@ def _caa_tree(domain: str) -> List[str]:
     return names
 
 
+# RFC 8659 section 4.2: issuer-domain-name = label *("." label), where
+# label = (ALPHA / DIGIT) *( *("-") (ALPHA / DIGIT)).
+_CAA_ISSUER_DOMAIN = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$"
+)
+
+
 def _raw_check_caa(domain: str) -> Dict[str, Any]:
     """Check CAA (Certification Authority Authorization) records.
 
@@ -3786,6 +3873,10 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
         "authorized_cas": [],
         "wildcard_cas": [],
         "iodef_destinations": [],
+        # issue and issuewild values whose issuer is not a domain name, and
+        # iodef values that are not a URL. Neither is listed as configured.
+        "invalid_issuers": [],
+        "invalid_iodef": [],
         "caa_source": None,
         "inherited": False,
         "issues": [],
@@ -3799,6 +3890,20 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
             "plain_english": plain_english,
             "fix": fix,
         })
+
+    def _invalid_issuer(tag, ca_name):
+        result["invalid_issuers"].append({"tag": tag, "value": ca_name})
+        _add_issue(
+            "error",
+            f"CAA {tag} value is not a domain name: {ca_name}",
+            f"The {tag} record names \"{ca_name}\" as the issuer. RFC 8659 section 4.2 wants "
+            "the Certificate Authority's domain name and nothing else, for example "
+            "letsencrypt.org with no https:// and no trailing dot. This value matches no "
+            "Certificate Authority, so the record authorizes nobody, and with no other "
+            f"{tag} record that does, the next certificate request or renewal is refused.",
+            f"Replace the value with the domain name your Certificate Authority documents "
+            f'for CAA, e.g. 0 {tag} "letsencrypt.org".',
+        )
 
     resolver = _get_resolver()
     _queried = (domain or "").lower().rstrip(".")
@@ -3865,17 +3970,40 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
                 if value and value != ";":
                     # Extract CA name (strip any parameters after ;)
                     ca_name = value.split(";")[0].strip()
-                    if ca_name:
+                    if ca_name and not _CAA_ISSUER_DOMAIN.match(ca_name):
+                        _invalid_issuer(tag_l, ca_name)
+                    elif ca_name:
                         result["authorized_cas"].append(ca_name)
             elif tag_l == "issuewild":
                 result["has_issuewild"] = True
                 if value and value != ";":
                     ca_name = value.split(";")[0].strip()
-                    if ca_name:
+                    if ca_name and not _CAA_ISSUER_DOMAIN.match(ca_name):
+                        _invalid_issuer(tag_l, ca_name)
+                    elif ca_name:
                         result["wildcard_cas"].append(ca_name)
             elif tag_l == "iodef":
-                result["has_iodef"] = True
-                result["iodef_destinations"].append(value)
+                # RFC 8659 section 4.4: iodef takes a URL, and the scheme
+                # picks the reporting method. A bare address or hostname
+                # names no method, so no report is sent.
+                if value.strip().lower().startswith(("mailto:", "http:", "https:")):
+                    result["has_iodef"] = True
+                    result["iodef_destinations"].append(value)
+                else:
+                    result["invalid_iodef"].append(value)
+                    _iodef_fix = (
+                        f'0 iodef "mailto:{value.strip()}"'
+                        if "@" in value and " " not in value.strip()
+                        else f'0 iodef "mailto:security@{domain}"'
+                    )
+                    _add_issue(
+                        "warning",
+                        f"CAA iodef value is not a URL: {value}",
+                        f"The iodef record's value is \"{value}\". RFC 8659 section 4.4 wants a URL "
+                        "that starts with mailto:, http: or https:. Without one a Certificate "
+                        "Authority has no way to send a violation report, so none arrives.",
+                        f"Replace the iodef record with one that carries a URL, for example {_iodef_fix}.",
+                    )
 
             # Check for unknown critical flags
             if flags & 0x80:  # Issuer Critical flag
@@ -3884,15 +4012,18 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
                         "warning",
                         f"Unknown critical CAA tag: {tag}",
                         f"The tag '{tag}' has the critical flag set but is not a standard CAA tag. "
-                        "CAs that do not understand this tag must refuse to issue certificates.",
-                        "Verify this tag is intentional. Standard tags are: issue, issuewild, iodef.",
+                        "CAs that do not understand this tag must refuse to issue certificates "
+                        "(RFC 8659 section 4.1), whatever the issue records allow.",
+                        f"Remove the {tag} record, or publish it with flag 0 instead of {flags}, unless "
+                        "your Certificate Authority documents this tag. Standard tags are: issue, issuewild, iodef.",
                     )
 
         result["records"] = raw_records
         result["record_count"] = len(raw_records)
 
         # Validation checks
-        if result["has_issue"] and not result["authorized_cas"]:
+        if (result["has_issue"] and not result["authorized_cas"]
+                and not any(i["tag"] == "issue" for i in result["invalid_issuers"])):
             # issue ";" means no CA is authorized -- intentional lockdown
             _add_issue(
                 "info",
@@ -3933,7 +4064,7 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
                 'Add a CAA record: 0 issuewild "yourca.com" or 0 issuewild ";" to block wildcard issuance.',
             )
 
-        if result["has_issue"] and not result["has_iodef"]:
+        if result["has_issue"] and not result["has_iodef"] and not result["invalid_iodef"]:
             _add_issue(
                 "info",
                 "No CAA violation reporting (iodef)",
@@ -4115,8 +4246,17 @@ def _raw_check_nameservers(domain: str) -> Dict[str, Any]:
             ns_info["lookup_failed"] = failed
             return ns_info, None
 
-        # Use first IPv4 address for the query
-        ns_ip = ns_info["ipv4"][0] if ns_info["ipv4"] else ns_info["ipv6"][0]
+        # A nameserver whose every address is private, loopback or
+        # link-local answers nobody outside its own network. It resolves,
+        # but it is not a working nameserver for the internet.
+        _routable = [ip for ip in ns_info["ipv4"] + ns_info["ipv6"]
+                     if not _ns_address_unroutable(ip)]
+        if not _routable:
+            ns_info["unreachable"] = True
+            return ns_info, None
+
+        # Use the first reachable address for the query, IPv4 before IPv6
+        ns_ip = _routable[0]
         if _is_private_ip(ns_ip):
             return ns_info, None
         try:
@@ -4160,16 +4300,29 @@ def _raw_check_nameservers(domain: str) -> Dict[str, Any]:
     probed = list(_probe_executor.map(_probe_ns, sorted(ns_hostnames)))
     ns_details = [info for info, _ in probed]
 
+    # Networks are counted from the addresses the internet can reach: a
+    # private address is not a second network path.
     networks_v4 = set()
+    networks_v6 = set()
     for ns_info in ns_details:
         for ip_str in ns_info["ipv4"]:
+            if _ns_address_unroutable(ip_str):
+                continue
             try:
                 networks_v4.add(str(ipaddress.IPv4Network(f"{ip_str}/24", strict=False)))
+            except (ValueError, TypeError):
+                pass
+        for ip_str in ns_info["ipv6"]:
+            if _ns_address_unroutable(ip_str):
+                continue
+            try:
+                networks_v6.add(str(ipaddress.IPv6Network(f"{ip_str}/48", strict=False)))
             except (ValueError, TypeError):
                 pass
 
     result["nameservers"] = ns_details
     result["networks"] = list(networks_v4)
+    result["networks_v6"] = list(networks_v6)
 
     auth_results = []
     soa_serials = {}
@@ -4287,9 +4440,38 @@ def _raw_check_nameservers(domain: str) -> Dict[str, Any]:
             "Remove the lame nameserver records or fix their DNS entries.",
         )
 
+    # 2b. Nameservers that resolve only to addresses the internet cannot reach
+    unreachable_ns = [ns for ns in ns_details if ns.get("unreachable")]
+    if unreachable_ns:
+        _n = len(unreachable_ns)
+        _listed = ", ".join(
+            f"{ns['hostname']} ({', '.join(ns['ipv4'] + ns['ipv6'])})" for ns in unreachable_ns
+        )
+        _left = sum(1 for ns in ns_details if ns["resolves"] and not ns.get("unreachable"))
+        _add_issue(
+            "error",
+            f"{_n} nameserver{'s' if _n != 1 else ''} at a private address, unreachable from the internet",
+            f"{'These nameservers resolve' if _n != 1 else 'This nameserver resolves'} only to "
+            f"private, loopback or link-local addresses: {_listed}. Nothing on the internet can "
+            f"reach such an address, so resolvers that pick {'one of them' if _n != 1 else 'it'} "
+            f"time out and retry elsewhere, and the domain has {_left} working "
+            f"nameserver{'s' if _left != 1 else ''}, not {result['ns_count']}.",
+            f"Point {'these nameservers' if _n != 1 else 'this nameserver'} at a public address, "
+            f"or remove {'them' if _n != 1 else 'it'} from the NS records here and at the registrar.",
+        )
+
     # 3. Network diversity check
-    resolving_ns = [ns for ns in ns_details if ns["resolves"]]
-    if len(networks_v4) == 1 and len(resolving_ns) >= 2:
+    resolving_ns = [ns for ns in ns_details if ns["resolves"] and not ns.get("unreachable")]
+    if len(networks_v4) == 0 and len(networks_v6) == 1 and len(resolving_ns) >= 2:
+        _add_issue(
+            "warning",
+            "All nameservers on the same IPv6 /48 network",
+            "All nameservers have IPv6 addresses only, and all of them sit in the same /48 "
+            "network block. A network outage, routing issue, or datacenter failure could take "
+            "down all nameservers simultaneously.",
+            "Use nameservers on different networks, ideally from different providers.",
+        )
+    elif len(networks_v4) == 1 and len(resolving_ns) >= 2:
         _add_issue(
             "warning",
             "All nameservers on the same /24 network",
@@ -4634,17 +4816,20 @@ def retry_ct_card(domain: str) -> Dict[str, Any]:
     result first. CAA is read so the card can still compare certificates
     with the CAs the domain allows.
     """
+    # CAA is read on every call, a cached certificate list included: the
+    # list is kept for a day and the CAA record may have changed since.
+    try:
+        caa = _raw_check_caa(domain)
+    except Exception:
+        caa = {}
     raw = _get_cached_ct(domain)
     if raw is None:
-        try:
-            caa = _raw_check_caa(domain)
-        except Exception:
-            caa = {}
         raw = _raw_check_ct_uncached(domain, {"caa": caa})
         if not raw.get("unavailable_reason"):
             _set_cached_ct(domain, raw)
             with _ct_cache_lock:
                 _ct_timeout_cache.pop(domain, None)
+    raw = _ct_compare_with_caa(raw, caa)
     card = transform_ct(raw, domain)
     attach_what_this_is([card])
     return card
@@ -4702,6 +4887,150 @@ def _ct_renewed(cert: Dict[str, Any], not_after: datetime,
         any(end > not_after and _ct_name_covered(name, covered) for end, covered in later)
         for name in names
     )
+
+
+# CAA issuer domains and the certificate issuer names each one covers. A CA
+# is named in CAA by a domain (RFC 8659 section 4.2) and in a certificate by
+# an Organization and a CN, and the two share no text for most current
+# intermediates (letsencrypt.org issues as "O=Let's Encrypt, CN=R11"), so the
+# comparison needs this table. Each entry: (CAA issuer domains, lowercase
+# markers looked for in the certificate's issuer DN).
+_CT_CA_GROUPS: List[Tuple[frozenset, Tuple[str, ...]]] = [
+    (frozenset({"letsencrypt.org"}),
+     ("let's encrypt", "internet security research group")),
+    (frozenset({"pki.goog"}), ("google trust services",)),
+    (frozenset({"sectigo.com", "comodoca.com", "comodo.com", "usertrust.com",
+                "trust-provider.com"}),
+     ("sectigo", "comodo", "usertrust", "zerossl")),
+    (frozenset({"amazon.com", "amazontrust.com", "awstrust.com", "amazonaws.com",
+                "aws.amazon.com"}),
+     ("amazon",)),
+    (frozenset({"digicert.com", "www.digicert.com", "digicert.ne.jp",
+                "cybertrust.ne.jp", "symantec.com", "thawte.com", "geotrust.com",
+                "rapidssl.com", "quovadisglobal.com", "digitalcertvalidation.com"}),
+     ("digicert", "geotrust", "thawte", "rapidssl", "quovadis")),
+    (frozenset({"godaddy.com", "starfieldtech.com"}),
+     ("godaddy", "go daddy", "starfield")),
+    (frozenset({"globalsign.com"}), ("globalsign", "alphassl")),
+    (frozenset({"entrust.net", "affirmtrust.com"}), ("entrust", "affirmtrust")),
+    (frozenset({"buypass.com", "buypass.no"}), ("buypass",)),
+    (frozenset({"ssl.com"}), ("ssl.com", "ssl corp")),
+    (frozenset({"certum.pl"}), ("certum", "asseco", "unizeto")),
+    (frozenset({"microsoft.com"}), ("microsoft",)),
+    (frozenset({"identrust.com"}), ("identrust",)),
+    (frozenset({"actalis.it"}), ("actalis",)),
+    (frozenset({"harica.gr"}), ("harica", "hellenic academic")),
+]
+
+
+def _ct_issuer_group(issuer_dn: str) -> Optional[int]:
+    """Index in _CT_CA_GROUPS of the CA a certificate issuer DN belongs to."""
+    dn = (issuer_dn or "").lower()
+    for idx, (_domains, markers) in enumerate(_CT_CA_GROUPS):
+        if any(m in dn for m in markers):
+            return idx
+    return None
+
+
+def _ct_caa_group(caa_domain: str) -> Optional[int]:
+    """Index in _CT_CA_GROUPS of the CA a CAA issuer domain names."""
+    for idx, (domains, _markers) in enumerate(_CT_CA_GROUPS):
+        if caa_domain in domains:
+            return idx
+    return None
+
+
+def _ct_compare_with_caa(ct: Dict[str, Any], raw_caa: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The CT result with its issuers held against the CAs CAA allows.
+
+    Returns a copy, so a cached CT result is never changed, and replaces any
+    earlier comparison: the certificate list is cached for a day, while the
+    CAA record it is compared with is read on every audit.
+
+    An issuer is a mismatch only when this audit knows which CA it is, knows
+    every CA the record names, and the two do not meet. A pair it cannot
+    place either way is reported as not matched, never as a mismatch.
+    """
+    if not isinstance(ct, dict) or ct.get("unavailable_reason") or ct.get("status") == "unavailable":
+        return ct
+    result = dict(ct)
+    issues = [i for i in (ct.get("issues") or []) if not i.get("caa_comparison")]
+    mismatches: List[Dict[str, Any]] = []
+    unmatched: List[Dict[str, Any]] = []
+
+    raw_caa = raw_caa if isinstance(raw_caa, dict) else {}
+    # issuewild governs wildcard certificates (RFC 8659 section 4.3), and the
+    # issuer list here does not say which certificates were wildcards, so a
+    # CA named in either property counts as allowed.
+    allowed: List[str] = []
+    if not raw_caa.get("lookup_failed"):
+        for ca in list(raw_caa.get("authorized_cas") or []) + list(raw_caa.get("wildcard_cas") or []):
+            ca = str(ca).lower().strip().strip('"').rstrip(".")
+            if ca and ca not in allowed:
+                allowed.append(ca)
+
+    issuer_dns = result.get("issuer_dns") or {}
+    if allowed:
+        allowed_groups = {_ct_caa_group(ca) for ca in allowed}
+        every_caa_known = None not in allowed_groups
+        for issuer_info in result.get("issuers") or []:
+            name = issuer_info.get("name") or ""
+            dn = (issuer_dns.get(name) or name).lower()
+            group = _ct_issuer_group(dn)
+            matched = group is not None and group in allowed_groups
+            if not matched:
+                for ca in allowed:
+                    # The CAA domain itself, or its registrable label, in
+                    # the issuer's name: digicert.com and "DigiCert Inc".
+                    labels = ca.split(".")
+                    label = labels[-2] if len(labels) >= 2 else labels[0]
+                    if ca in dn or (len(label) >= 4 and label in dn):
+                        matched = True
+                        break
+            if matched:
+                continue
+            entry = {"cert_issuer": name, "caa_allows": list(allowed)}
+            if group is not None and every_caa_known:
+                mismatches.append(entry)
+            else:
+                unmatched.append(entry)
+
+    caa_issues = []
+    for mm in mismatches:
+        caa_issues.append({
+            "severity": "warning",
+            "issue": f"Certificate from {mm['cert_issuer']} not in CAA",
+            "plain_english": (
+                f"CT logs show certificates issued by {mm['cert_issuer']}, but CAA only allows: "
+                f"{', '.join(mm['caa_allows'])}. "
+                "These may be older certs issued before CAA was configured, or certs for a "
+                "subdomain that publishes its own CAA record."
+            ),
+            "fix": "Verify these certificates are expected. Update CAA to include this issuer or revoke unauthorized certs.",
+            "caa_comparison": True,
+        })
+    for um in unmatched:
+        caa_issues.append({
+            "severity": "info",
+            "issue": f"Could not match {um['cert_issuer']} to a CAA entry",
+            "plain_english": (
+                f"CT logs show certificates issued by {um['cert_issuer']}. This audit cannot tell "
+                f"whether that issuer belongs to a CA the CAA record allows "
+                f"({', '.join(um['caa_allows'])}), so it was not compared. Check it by hand."
+            ),
+            "fix": None,
+            "caa_comparison": True,
+        })
+
+    result["caa_mismatches"] = mismatches
+    result["caa_unmatched"] = unmatched
+    result["issues"] = caa_issues + issues
+    if any(i.get("severity") == "warning" for i in result["issues"]):
+        result["status"] = "warning"
+    elif result.get("status") == "warning":
+        # The warning came from a comparison that no longer holds.
+        result["status"] = "ok" if result.get("active_certs") else "info"
+    return result
 
 
 def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str, Any]:
@@ -4910,6 +5239,9 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
 
     # Analyze certs
     issuer_counts: Dict[Any, int] = {}
+    # Short name to the full issuer DN: the CAA comparison reads the
+    # Organization, which the short name (the CN) leaves out.
+    issuer_dns: Dict[Any, str] = {}
     active_count = 0
     wildcards = []
     expiring_soon = []
@@ -4938,6 +5270,7 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
                 issuer_short = part[2:]
 
         issuer_counts[issuer_short] = issuer_counts.get(issuer_short, 0) + 1
+        issuer_dns.setdefault(issuer_short, issuer_name)
 
         # Parse dates
         not_after_str = cert.get("not_after")
@@ -5016,6 +5349,8 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
         reverse=True,
     )
 
+    result["issuer_dns"] = issuer_dns
+
     # Deduplicate wildcards by common_name
     seen_wc = set()
     unique_wc = []
@@ -5029,60 +5364,6 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
     result["expired_recent"] = expired_recent[:10]
     result["subdomains_found"] = sorted(subdomains)[:50]
 
-    # CAA mismatch analysis
-    raw_caa = raw_results.get("caa", {})
-    authorized_cas = raw_caa.get("authorized_cas", [])
-    if authorized_cas:
-        # Normalize CA names for comparison
-        caa_normalized = set()
-        for ca in authorized_cas:
-            caa_normalized.add(ca.lower().strip().strip('"'))
-
-        # Check if any cert issuers don't match CAA
-        for issuer_info in result["issuers"]:
-            issuer_lower = issuer_info["name"].lower()
-            # Check if any CAA entry is a substring of the issuer (or vice versa)
-            matched = False
-            for caa_ca in caa_normalized:
-                if caa_ca in issuer_lower or issuer_lower in caa_ca:
-                    matched = True
-                    break
-                # Common mappings
-                if caa_ca == "letsencrypt.org" and "let's encrypt" in issuer_lower:
-                    matched = True
-                    break
-                if caa_ca == "digicert.com" and "digicert" in issuer_lower:
-                    matched = True
-                    break
-                if caa_ca == "sectigo.com" and ("sectigo" in issuer_lower or "comodo" in issuer_lower):
-                    matched = True
-                    break
-                if caa_ca == "pki.goog" and "google" in issuer_lower:
-                    matched = True
-                    break
-                if caa_ca == "amazon.com" and "amazon" in issuer_lower:
-                    matched = True
-                    break
-                if caa_ca == "comodoca.com" and ("comodo" in issuer_lower or "sectigo" in issuer_lower):
-                    matched = True
-                    break
-            if not matched:
-                result["caa_mismatches"].append({
-                    "cert_issuer": issuer_info["name"],
-                    "caa_allows": authorized_cas,
-                })
-
-    # Set status based on findings
-    if result["caa_mismatches"]:
-        result["status"] = "warning"
-        for mm in result["caa_mismatches"]:
-            _add_issue(
-                "warning",
-                f"Certificate from {mm['cert_issuer']} not in CAA",
-                f"CT logs show certificates issued by {mm['cert_issuer']}, but CAA only allows: {', '.join(mm['caa_allows'])}. "
-                "These may be older certs issued before CAA was configured.",
-                "Verify these certificates are expected. Update CAA to include this issuer or revoke unauthorized certs.",
-            )
     if expiring_soon:
         result["status"] = "warning"
         _add_issue(
@@ -5096,7 +5377,7 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
     if result["status"] == "info" and active_count > 0:
         result["status"] = "ok"
 
-    return result
+    return _ct_compare_with_caa(result, raw_results.get("caa"))
 
 
 # ============================================================
@@ -5914,7 +6195,11 @@ def _dns_host(domain: str, raw_results: Dict) -> Optional[Dict]:
     try:
         ns = [n.get("hostname", "") for n in
               (raw_results.get("nameservers") or {}).get("nameservers") or []]
-        return dns_host_block(domain, ns or lookup_ns(domain, _get_resolver(4.0)))
+        if ns:
+            # The name has its own NS record, so it is the zone.
+            return dns_host_block(domain, ns)
+        zone, ns = lookup_zone(domain, _get_resolver(4.0))
+        return dns_host_block(domain, ns, zone)
     except Exception:
         return None
 
@@ -6158,6 +6443,12 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
     _bimi_dmarc_found = bool(_bimi_dmarc.get("record")) or bool(_bimi_dmarc.get("inherited_policy"))
     _bimi_dmarc_policy = (_bimi_dmarc.get("policy") or _bimi_dmarc.get("inherited_policy") or "").lower() or None
     _bimi_dmarc_enforcing = _bimi_dmarc_policy in ("quarantine", "reject")
+    _bimi_org = _report_org_domain(domain, tree_walk_result)
+    try:
+        _bimi_blockers = _bimi_dmarc_blockers(domain, _bimi_dmarc, tree_walk_result, _bimi_org)
+    except Exception:
+        log.warning("BIMI DMARC prerequisite read failed", exc_info=True)
+        _bimi_blockers = []
 
     # Positive non-mail declarations, per direction (see _receives_no_mail).
     # Absent MX alone never waives DKIM / MTA-STS / TLS-RPT / BIMI:
@@ -6246,7 +6537,9 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             lambda: check_bimi(domain, dmarc_enforcing_override=_bimi_enforcing,
                                 dmarc_found_override=_bimi_found,
                                 dmarc_pct_override=_bimi_pct,
-                                dmarc_policy_override=_bimi_policy),
+                                dmarc_policy_override=_bimi_policy,
+                                org_domain=_bimi_org,
+                                dmarc_blockers_override=_bimi_blockers),
             lambda raw: transform_bimi(raw, domain, has_mx=has_mx, non_mail=sends_no_mail),
             "BIMI"))
 
@@ -6448,6 +6741,17 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                     raw_results["dkim"] = {"found_selectors": [], "tested_count": 0, "timed_out": True}
                 _p2_cards[key] = _timeout_card(label)
                 _notify(label)
+
+    # The CT check runs beside the CAA check, so it cannot read CAA's answer
+    # while it runs, and its certificate list may come from a day-old cache.
+    # The comparison is made here, from this audit's CAA result. With no CAA
+    # result (timed out, failed) nothing is compared.
+    if "ct" in _p2_transforms and isinstance(raw_results.get("ct"), dict):
+        try:
+            raw_results["ct"] = _ct_compare_with_caa(raw_results["ct"], raw_results.get("caa"))
+            _p2_cards["ct"] = _p2_transforms["ct"](raw_results["ct"])
+        except Exception:
+            log.warning("CT against CAA comparison failed", exc_info=True)
 
     # --- Sender map (Sendermap) ---
     # After Phase 2, so the map reads the answers the checks cached, and
@@ -7114,6 +7418,14 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         )
 
     # --- Snapshot storage & change detection ---
+    # Whether anything was stored for this domain before this audit: the
+    # snapshot written below would otherwise make every audit look like a
+    # later one, and the page's "now tracked" line would never show.
+    try:
+        _first_tracked_audit = not get_all_history(domain, limit_per_type=1)
+    except Exception:
+        _first_tracked_audit = False
+
     # Store current records for future change tracking
     try:
         store_audit_snapshots(domain, raw_results)
@@ -7130,6 +7442,8 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
 
     # Build change detection from history + current raw results
     change_detection = build_change_detection(raw_results, record_history)
+    if _first_tracked_audit:
+        change_detection = {"status": "first_audit", "changes": []}
 
     # Build consistency findings (Part 4)
     consistency = build_consistency_findings(raw_results, checks)

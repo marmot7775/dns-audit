@@ -85,7 +85,14 @@
   is held after every SPF and DKIM step (plan_records.build_change_set). No language
   model, nothing to a third party, and the stepper keeps its state in the page only,
   so the privacy page stays as it is.
-- Cache key format: "domain:selector:scope" (5 min TTL)
+- Cache key format: "domain:selector:scope" (5 min TTL; 30 s, server.CACHE_SHORT_TTL,
+  when an essential card is Not checked). `fresh=1` on /api/audit and the stream
+  asks for a new run and is honoured once the cached result is 30 s old; the page
+  sends it when the same domain and scope are run again. A CT retry that answers
+  drops the domain's cached audits whose CT card was Not checked.
+- Rate limits are per IP: audits, PDF and /api/ct share 10 a minute; /api/step-check
+  has its own 30 a minute; usage notes are per hour. `_sweep_ip_tables` empties
+  all three tables once a minute (the privacy page states the timing).
 - Audit log: audit.log (JSON-lines, GDPR-safe). Fields: ts, domain, scope,
   duration_s, checks, ua, bot, source, status, vid, plus error when status is
   not "ok", ref when a Referer was sent, and aprf (none, published, ignored,

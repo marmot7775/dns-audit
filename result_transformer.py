@@ -2963,6 +2963,10 @@ _RECORD_TYPE_LABELS = {
 }
 
 
+# Shown in place of the value on the side of a change where nothing is published.
+_NO_RECORD_PUBLISHED = "(no record published)"
+
+
 def _classify_change(record_type: str, old_value: str, new_value: str) -> Dict:
     """Analyze what specifically changed between two record values and whether
     the change is an improvement or regression."""
@@ -3082,7 +3086,9 @@ def _normalize_record_for_comparison(value: str) -> str:
 
     Strips extra spaces, standardizes semicolon/space patterns (e.g. both
     ``p=quarantine;sp=reject`` and ``p=quarantine; sp=reject`` become the same
-    canonical form), and lowercases for comparison purposes.
+    canonical form). Letter case is kept: a DKIM key and the local part of a
+    reporting address are case sensitive. Hostname record types are compared
+    without case by the caller.
     """
     import re
     if not value:
@@ -3109,28 +3115,47 @@ def build_change_detection(
 
     changes = []
 
-    def _changed_pairs(snapshots):
+    def _comparable(record_type, value):
+        value = _normalize_record_for_comparison(value)
+        # These types hold hostnames, which compare without regard to case.
+        # Rows stored before hostnames were lowercased are still in the table.
+        if record_type in ("mx", "nameservers") or record_type.startswith("dane:"):
+            value = value.lower()
+        return value
+
+    def _changed_pairs(snapshots, record_type=""):
         """Consecutive (older, newer) snapshots that differ beyond whitespace
         (e.g. semicolon spacing from record normalization across runs)."""
         for i in range(len(snapshots) - 1):
             newer, older = snapshots[i], snapshots[i + 1]
-            if _normalize_record_for_comparison(newer["record_value"]) == \
-                    _normalize_record_for_comparison(older["record_value"]):
+            if _comparable(record_type, newer["record_value"]) == \
+                    _comparable(record_type, older["record_value"]):
                 continue
             if newer["record_hash"] != older["record_hash"]:
                 yield older, newer
 
     for record_type in _RECORD_TYPE_LABELS:
-        for older, newer in _changed_pairs(history.get(record_type, [])):
-            classification = _classify_change(
-                record_type, older["record_value"], newer["record_value"]
-            )
+        for older, newer in _changed_pairs(history.get(record_type, []), record_type):
+            label = _RECORD_TYPE_LABELS[record_type]
+            old_value, new_value = older["record_value"], newer["record_value"]
+            if not new_value:
+                # An empty snapshot is a removal: the type was published and
+                # a completed lookup no longer finds it.
+                classification = {"description": f"{label} record removed", "is_improvement": False}
+                new_value = _NO_RECORD_PUBLISHED
+            elif not old_value:
+                classification = {"description": f"{label} record published again", "is_improvement": True}
+                old_value = _NO_RECORD_PUBLISHED
+            else:
+                classification = _classify_change(record_type, old_value, new_value)
             changes.append({
                 "record_type": record_type,
-                "record_label": _RECORD_TYPE_LABELS[record_type],
+                "record_label": label,
+                # The card the page shows this change on, by its exact name.
+                "card": label,
                 "timestamp": newer["timestamp"],
-                "old_value": older["record_value"],
-                "new_value": newer["record_value"],
+                "old_value": old_value,
+                "new_value": new_value,
                 "description": classification["description"],
                 "is_improvement": classification["is_improvement"],
             })
@@ -3149,10 +3174,11 @@ def build_change_detection(
             is_improvement = None
         else:
             continue
-        for older, newer in _changed_pairs(snapshots):
+        for older, newer in _changed_pairs(snapshots, rt):
             changes.append({
                 "record_type": rt,
                 "record_label": label,
+                "card": "DKIM" if rt.startswith("dkim:") else "DANE",
                 "timestamp": newer["timestamp"],
                 "old_value": older["record_value"],
                 "new_value": newer["record_value"],
@@ -9059,6 +9085,10 @@ def transform_tls_rpt(raw: Dict, domain: str, has_mx: bool = True, non_mail: boo
 
     destinations = raw.get("report_destinations", [])
     verdict = f"Reports to {len(destinations)} destination{'s' if len(destinations) != 1 else ''}"
+    if not destinations:
+        # A record that reaches nobody is not "Reports to 0 destinations".
+        verdict = ("No usable report destination" if raw.get("invalid_destinations")
+                   else "rua lists no destination")
     if raw.get("records_found", 0) > 1:
         verdict = (f"{raw['records_found']} TLS-RPT records published "
                    "(RFC 8460 requires exactly one)")
@@ -9071,6 +9101,13 @@ def transform_tls_rpt(raw: Dict, domain: str, has_mx: bool = True, non_mail: boo
     )
     if destinations:
         explanation += f" Reports are sent to: {_e(', '.join(destinations[:3]))}."
+    else:
+        explanation = (
+            "A TLS-RPT record (<a href=\"https://datatracker.ietf.org/doc/html/rfc8460\" target=\"_blank\" rel=\"noopener\">RFC 8460</a>) "
+            "is published, but its <strong>rua</strong> tag names no address a report can be "
+            "sent to, so sending mail servers send none. Reports that never arrive look "
+            "exactly like having nothing to report."
+        )
 
     details = [_issue_to_detail(i) for i in raw.get("issues", [])]
     if destinations:
@@ -9214,7 +9251,7 @@ def transform_bimi(raw: Dict, domain: str, has_mx: bool = True, non_mail: bool =
             "configured": False,
             "declined": True,
             "explanation": (
-                f"The record at <strong>default._bimi.{_e(domain)}</strong> publishes no logo "
+                f"The record at <strong>default._bimi.{_e(raw.get('inherited_from') or domain)}</strong> publishes no logo "
                 "and no certificate. That is a BIMI declination: the domain states that it "
                 "does not want a brand logo shown. BIMI is a brand recognition feature, not "
                 "a security protocol, so nothing here needs fixing."
@@ -9568,13 +9605,13 @@ def transform_caa(raw: Dict, domain: str) -> Dict:
     if authorized_cas:
         for ca in authorized_cas:
             details.append({"type": "good", "text": f"Authorized CA: {ca}"})
-    elif has_issue:
+    elif has_issue and not any(i.get("tag") == "issue" for i in raw.get("invalid_issuers") or []):
         details.append({"type": "info", "text": "Certificate issuance restricted (issue \";\")"})
 
     if wildcard_cas:
         for ca in wildcard_cas:
             details.append({"type": "good", "text": f"Wildcard CA: {ca}"})
-    elif has_issuewild:
+    elif has_issuewild and not any(i.get("tag") == "issuewild" for i in raw.get("invalid_issuers") or []):
         details.append({"type": "info", "text": "Wildcard issuance blocked (issuewild \";\")"})
 
     if has_iodef:
@@ -9601,9 +9638,22 @@ def transform_caa(raw: Dict, domain: str) -> Dict:
     else:
         verdict = "Certificate issuance restricted"
 
-    # Status logic
+    # A record that does not do what it was published for leads the verdict.
+    invalid_issuers = raw.get("invalid_issuers") or []
+    critical_unknown = any(
+        str(i.get("issue", "")).startswith("Unknown critical CAA tag") for i in issues
+    )
+    if invalid_issuers:
+        verdict = f"Issuer is not a domain name: {invalid_issuers[0]['value']}"
+    elif critical_unknown:
+        verdict = "A critical tag blocks issuance"
+
+    # Status logic. A warning the check raised (an unknown critical tag, an
+    # iodef value that is not a URL) outranks the presence of an issue tag.
     if any(i.get("severity") == "error" for i in issues):
         status = "fail"
+    elif any(i.get("severity") == "warning" for i in issues):
+        status = "warn"
     elif record_count > 0 and has_issue:
         status = "pass"
 
@@ -10102,8 +10152,17 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
     # Details
     details = []
 
-    # NS count
-    if ns_count >= 3:
+    # NS count. A nameserver at a private address is published but answers
+    # nobody on the internet, so it is not counted as redundancy.
+    unreachable = [ns for ns in nameservers if ns.get("unreachable")]
+    usable = ns_count - len(unreachable)
+    if unreachable:
+        details.append({
+            "type": "error" if usable < 2 else "warning",
+            "text": (f"{usable} of {ns_count} nameservers reachable from the internet"
+                     + (" (single point of failure)" if usable == 1 else "")),
+        })
+    elif ns_count >= 3:
         details.append({"type": "good", "text": f"{ns_count} nameservers configured (good redundancy)"})
     elif ns_count == 2:
         details.append({"type": "good", "text": "2 nameservers configured (minimum redundancy)"})
@@ -10111,7 +10170,7 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
         details.append({"type": "error", "text": "Only 1 nameserver (single point of failure)"})
 
     # Resolution and authoritative status
-    resolving = [ns for ns in nameservers if ns.get("resolves")]
+    resolving = [ns for ns in nameservers if ns.get("resolves") and not ns.get("unreachable")]
     not_resolving = [ns for ns in nameservers if not ns.get("resolves")]
     if not_resolving:
         for ns in not_resolving:
@@ -10122,6 +10181,8 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
     if resolving:
         for ns in resolving:
             ip = ns.get("ipv4", [""])[0] if ns.get("ipv4") else ""
+            if not ip and ns.get("ipv6"):
+                ip = ns["ipv6"][0]
             ip_part = f" ({ip})" if ip else ""
             auth = ns.get("authoritative")
             rtt = ns.get("response_time_ms")
@@ -10135,7 +10196,10 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
                 ipv4_str = ", ".join(ns.get("ipv4", []))
                 ipv6_count = len(ns.get("ipv6", []))
                 ip_info = ipv4_str
-                if ipv6_count:
+                if ipv6_count and not ipv4_str:
+                    # IPv6 only: the address itself, not "( + 1 IPv6)".
+                    ip_info = ", ".join(ns.get("ipv6", []))
+                elif ipv6_count:
                     ip_info += f" + {ipv6_count} IPv6"
                 if ip_info:
                     details.append({"type": "good", "text": f"{ns['hostname']} resolves ({ip_info})"})
@@ -10153,6 +10217,8 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
     # Network diversity
     if len(networks) >= 2:
         details.append({"type": "good", "text": f"Network diversity: {len(networks)} distinct /24 networks"})
+    elif not networks and len(raw.get("networks_v6") or []) >= 2:
+        details.append({"type": "good", "text": f"Network diversity: {len(raw['networks_v6'])} distinct IPv6 /48 networks"})
 
     # Providers
     if providers:
@@ -10188,7 +10254,9 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
             details.append(_issue_to_detail(issue))
 
     # Verdict
-    if providers:
+    if unreachable:
+        verdict = f"{usable} of {ns_count} nameservers reachable"
+    elif providers:
         verdict = ", ".join(providers)
     else:
         verdict = f"{ns_count} nameserver{'s' if ns_count != 1 else ''}"

@@ -32,6 +32,10 @@ class DnsHost:
 
 
 _RELATIVE = "Enter the name without your domain (`_dmarc`, not `_dmarc.{domain}`)."
+# A subdomain kept in its parent's zone: names are relative to the parent.
+_RELATIVE_SUB = ("`{domain}` sits inside the `{zone}` zone, so that is the domain to select. "
+                 "Enter each name without `{zone}` on the end (`_dmarc.{sub}`, not "
+                 "`_dmarc.{domain}`). For `{domain}` itself, enter `{sub}`.")
 
 HOSTS: Tuple[DnsHost, ...] = (
     DnsHost(
@@ -212,31 +216,50 @@ def host_for(ns_hosts: Iterable[str]) -> Optional[DnsHost]:
     return next(h for h in HOSTS if h.name == name)
 
 
-def lookup_ns(domain: str, resolver: Optional[dns.resolver.Resolver] = None) -> List[str]:
-    """The domain's nameserver names, from its own NS record or its parent's (a
-    subdomain usually sits in its parent's zone). Empty when neither answers."""
+def lookup_zone(domain: str, resolver: Optional[dns.resolver.Resolver] = None) -> Tuple[str, List[str]]:
+    """The zone the domain's records are edited in and that zone's nameserver names:
+    the domain itself when it has its own NS record, else the nearest name above it
+    that does (a subdomain usually sits in its parent's zone). ("", []) when none
+    answers."""
     resolver = resolver or dns.resolver.Resolver()
     labels = domain.lower().rstrip(".").split(".")
-    for name in (".".join(labels), ".".join(labels[1:])):
+    for start in range(len(labels)):
+        name = ".".join(labels[start:])
         if name.count(".") < 1:
             break
         try:
             answer = resolver.resolve(name, "NS", lifetime=4)
         except Exception:
             continue
-        return sorted(str(r.target).rstrip(".").lower() for r in answer)
-    return []
+        return name, sorted(str(r.target).rstrip(".").lower() for r in answer)
+    return "", []
 
 
-def dns_host_block(domain: str, ns_hosts: Iterable[str]) -> Optional[Dict]:
+def lookup_ns(domain: str, resolver: Optional[dns.resolver.Resolver] = None) -> List[str]:
+    """The domain's nameserver names, from its own NS record or the zone above it.
+    Empty when neither answers."""
+    return lookup_zone(domain, resolver)[1]
+
+
+def dns_host_block(domain: str, ns_hosts: Iterable[str], zone: str = "") -> Optional[Dict]:
     """The result's dns_host field: the host's name and steps, with the name rule worded
-    for this domain, or None when no one host is known."""
+    for this domain, or None when no one host is known. `zone` is the name the
+    nameservers were found at. When the audited name sits inside a parent's zone, the
+    Name field is relative to that parent, so "@" and a bare `_dmarc` would land on
+    the parent's own records: the rule then names the zone and keeps the subdomain's
+    labels in every example."""
     host = host_for(ns_hosts)
     if host is None:
         return None
     block = asdict(host)
     block.pop("ns")
     block["steps"] = list(host.steps)
-    block["name_tip"] = (_RELATIVE.format(domain=domain)
-                         + f" For the domain itself, {host.apex}.")
+    domain = domain.lower().rstrip(".")
+    zone = (zone or domain).lower().rstrip(".")
+    if zone != domain and domain.endswith("." + zone):
+        sub = domain[: -len(zone) - 1]
+        block["name_tip"] = _RELATIVE_SUB.format(domain=domain, zone=zone, sub=sub)
+    else:
+        block["name_tip"] = (_RELATIVE.format(domain=domain)
+                             + f" For the domain itself, {host.apex}.")
     return block

@@ -150,7 +150,7 @@ def test_a_pdf_whose_audit_throws_logs_an_error(monkeypatch, entries):
 
     resp = _client().get("/api/audit/pdf-boom.example.com/pdf")
 
-    assert resp.status_code == 500
+    assert resp.status_code == 503
     entry = entries[-1]
     _assert_same_shape(entry)
     assert (entry["source"], entry["status"], entry["error"]) == ("pdf", "error", "server_error")
