@@ -3037,7 +3037,9 @@ def _probe_dnssec_bogus(domain: str) -> bool:
       - A query (with SOA fallback if A returns NXDOMAIN) sent to a
         strict validating resolver (Quad9 9.9.9.9, DO=1) yields SERVFAIL.
       - The same query sent with CD=1 (checking disabled) to 8.8.4.4
-        yields NOERROR with at least one answer record.
+        yields NOERROR with at least one answer record. When that answer
+        is empty (no A record at the apex), SOA and then NS are tried the
+        same way on both resolvers.
 
     Any other outcome — including timeouts, exceptions, or one resolver
     disagreeing with the other — returns False. The probe fails closed
@@ -3082,7 +3084,25 @@ def _probe_dnssec_bogus(domain: str) -> bool:
         if u is None:
             return False
         u_rcode, u_count = u
-        return u_rcode == dns.rcode.NOERROR and u_count > 0
+        if u_rcode != dns.rcode.NOERROR:
+            return False
+        if u_count > 0:
+            return True
+        # NOERROR with no answer: a mail-only domain has no address record
+        # at its apex. A zone apex always has SOA and NS, so ask for those,
+        # on both paths, before giving up.
+        for qtype in ("SOA", "NS"):
+            if qtype == probe_qtype:
+                continue
+            v = _ask(VALIDATING_NS, qtype, want_dnssec=True, checking_disabled=False)
+            if v is None or v[0] != dns.rcode.SERVFAIL:
+                return False
+            u = _ask(UNVALIDATING_NS, qtype, want_dnssec=False, checking_disabled=True)
+            if u is None or u[0] != dns.rcode.NOERROR:
+                return False
+            if u[1] > 0:
+                return True
+        return False
     except Exception:
         return False
 
@@ -3119,14 +3139,33 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
         6: "DSA-NSEC3-SHA1 (deprecated)",
         7: "RSASHA1-NSEC3-SHA1 (legacy)",
         8: "RSA/SHA-256 (recommended)",
-        10: "RSA/SHA-512 (strong)",
+        10: "RSA/SHA-512",
+        12: "GOST R 34.10-2001 (deprecated)",
         13: "ECDSA P-256/SHA-256 (recommended, modern)",
         14: "ECDSA P-384/SHA-384 (strong)",
         15: "Ed25519 (recommended, modern)",
         16: "Ed448 (strong)",
+        17: "SM2/SM3 (rarely supported)",
+        18: "ML-DSA-44 (rarely supported)",
+        23: "GOST R 34.10-2012 (rarely supported)",
+        253: "Private algorithm",
+        254: "Private algorithm",
     }
-    DEPRECATED_ALGORITHMS = {1, 3, 6}
+    # MUST NOT for signing and for validation in the IANA registry.
+    DEPRECATED_ALGORITHMS = {1, 3, 6, 12}
     LEGACY_ALGORITHMS = {5, 7}
+    # Validation is MUST or RECOMMENDED in the registry, so validators in
+    # general use implement these. Anything else that is not deprecated (17,
+    # 23, private and unassigned numbers) is MAY at best, and a validator
+    # that implements none of a zone's algorithms treats the zone as
+    # unsigned (RFC 4035 section 5.2).
+    SUPPORTED_ALGORITHMS = {5, 7, 8, 10, 13, 14, 15, 16}
+    # DS digest types: 2 (SHA-256) and 4 (SHA-384) are the ones validators
+    # implement and the registry still allows for delegation.
+    SUPPORTED_DS_DIGESTS = {2, 4}
+    # MUST NOT for delegation and for validation (0 reserved, 3 GOST R
+    # 34.11-94, RFC 9906): the same row as the deprecated algorithms.
+    DEPRECATED_DS_DIGESTS = {0, 3}
 
     result: Dict[str, Any] = {
         "has_dnssec": False,
@@ -3174,13 +3213,17 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
         # as soft evidence, never as the sole basis for has_ds.
         result["validated_by_resolver"] = bool(dnskey_answers.response.flags & dns.flags.AD)
 
-        for algo in sorted({rdata.algorithm for rdata in dnskey_answers}):
+        algos = sorted({rdata.algorithm for rdata in dnskey_answers})
+        unsupported = [a for a in algos
+                       if a not in SUPPORTED_ALGORITHMS and a not in DEPRECATED_ALGORITHMS]
+        for algo in algos:
             algo_name = DNSSEC_ALGORITHMS.get(algo, f"Unknown ({algo})")
             result["algorithms"].append({
                 "number": algo,
                 "name": algo_name,
                 "deprecated": algo in DEPRECATED_ALGORITHMS,
                 "legacy": algo in LEGACY_ALGORITHMS,
+                "unsupported": algo in unsupported,
             })
 
             if algo in DEPRECATED_ALGORITHMS:
@@ -3196,10 +3239,24 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
                 _add_issue(
                     "warning",
                     f"Legacy DNSSEC algorithm: {algo_name}",
-                    f"Algorithm {algo} is functional but not recommended for new deployments. "
-                    "Modern algorithms offer better security and smaller signatures.",
-                    "Consider migrating to algorithm 13 (ECDSA P-256) for better performance and security.",
+                    f"Algorithm {algo} signs with SHA-1. The IANA DNSSEC registry marks it MUST NOT "
+                    "for signing (RFC 9905). Resolvers are still expected to validate it, but "
+                    "some have already dropped SHA-1 and treat such a zone as unsigned.",
+                    "Migrate to algorithm 13 (ECDSA P-256) or 8 (RSA/SHA-256).",
                 )
+        # Beside an algorithm validators do implement, a rare one costs
+        # nothing: they validate with the one they know.
+        if unsupported and not any(a in SUPPORTED_ALGORITHMS for a in algos):
+            _nums = ", ".join(str(a) for a in unsupported)
+            _add_issue(
+                "warning",
+                f"DNSSEC algorithm few resolvers support: {_nums}",
+                f"The zone is signed only with algorithm {_nums}, which is not among the "
+                "algorithms the IANA DNSSEC registry has validators implement. A resolver "
+                "that does not implement a zone's algorithm treats the zone as unsigned "
+                "(RFC 4035 section 5.2).",
+                "Sign the zone with algorithm 13 (ECDSA P-256) or 8 (RSA/SHA-256).",
+            )
         rrset = getattr(dnskey_answers, "rrset", None)
         return rrset.ttl if rrset else None
 
@@ -3264,6 +3321,14 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
     # users behind those resolvers.
     if should_probe_bogus and _probe_dnssec_bogus(domain):
         is_bogus = True
+        # A validating resolver answers SERVFAIL for a bogus zone, so the
+        # DNSKEY query above failed for the very reason the probe has now
+        # confirmed. The lookup is no longer unexplained.
+        result.pop("lookup_failed", None)
+        result["issues"] = [
+            i for i in result["issues"]
+            if not (i["issue"].startswith("DNSSEC check error")
+                    or i["issue"] == "DNSSEC check timed out")]
         _add_issue(
             "error",
             "DNSSEC validation failure (BOGUS state)",
@@ -3288,6 +3353,7 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
     # corroborating signal only (annotation, never as proof of has_ds).
     ds_found = False
     ds_algos = set()
+    ds_digests = set()
 
     # Method 1: Direct DS query via recursive resolver
     for attempt_resolver in [resolver, _get_dnssec_resolver(timeout=12.0)]:
@@ -3298,6 +3364,7 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
             ds_found = True
             for rdata in ds_answers:
                 ds_algos.add(rdata.algorithm)
+                ds_digests.add(getattr(rdata, "digest_type", None))
         except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
             continue
         except dns.exception.DNSException:
@@ -3346,6 +3413,7 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
                                     ds_found = True
                                     for rdata in rrset:
                                         ds_algos.add(rdata.algorithm)
+                                        ds_digests.add(getattr(rdata, "digest_type", None))
                                     break
                         except (dns.exception.DNSException, OSError):
                             continue
@@ -3364,6 +3432,7 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
                                         ds_found = True
                                         for rdata in rrset:
                                             ds_algos.add(rdata.algorithm)
+                                            ds_digests.add(getattr(rdata, "digest_type", None))
                                         break
                             except (dns.exception.DNSException, OSError):
                                 continue
@@ -3379,6 +3448,44 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
     if ds_found:
         result["has_ds"] = True
         result["ds_algorithms"] = sorted(ds_algos)
+        _digests = sorted(d for d in ds_digests if isinstance(d, int))
+        result["ds_digest_types"] = _digests
+        if _digests and not SUPPORTED_DS_DIGESTS.intersection(_digests):
+            if 1 in _digests:
+                _add_issue(
+                    "warning",
+                    "The only DS record uses a SHA-1 digest",
+                    "The DS record at the parent uses digest type 1 (SHA-1) and no "
+                    "stronger one is published. The IANA registry marks SHA-1 as MUST NOT "
+                    "for new DS records (RFC 9905). Resolvers still accept it today, so "
+                    "the chain validates, but SHA-1 is being retired.",
+                    "Ask your registrar to publish a SHA-256 (digest type 2) DS record "
+                    "for the same key, then remove the SHA-1 one.",
+                )
+            elif all(d in DEPRECATED_DS_DIGESTS for d in _digests):
+                result["ds_digest_unsupported"] = True
+                _add_issue(
+                    "error",
+                    "The only DS record uses a deprecated digest type",
+                    "The DS record at the parent uses digest type "
+                    + ", ".join(str(d) for d in _digests) + ", which the IANA registry "
+                    "marks MUST NOT for delegation and for validation (RFC 9906). "
+                    "Resolvers ignore such a DS record and treat the zone as unsigned.",
+                    "Ask your registrar to publish a SHA-256 (digest type 2) DS record "
+                    "for the same key.",
+                )
+            else:
+                result["ds_digest_unsupported"] = True
+                _add_issue(
+                    "warning",
+                    "The only DS record uses a digest type few resolvers support",
+                    "The DS record at the parent uses digest type "
+                    + ", ".join(str(d) for d in _digests) + " and no SHA-256 or SHA-384 "
+                    "one is published. A resolver that does not implement the digest "
+                    "ignores the DS record and treats the zone as unsigned.",
+                    "Ask your registrar to publish a SHA-256 (digest type 2) DS record "
+                    "for the same key.",
+                )
     elif result["has_dnssec"]:
         if result.get("validated_by_resolver"):
             _add_issue(
@@ -4179,12 +4286,17 @@ def _raw_check_dane(domain: str, raw_results: Dict[str, Any]) -> Dict[str, Any]:
     raw_dnssec = raw_results.get("dnssec")
     if raw_dnssec is None:
         raw_dnssec = _raw_check_dnssec(domain)
-    if raw_dnssec.get("lookup_failed"):
+    if raw_dnssec.get("lookup_failed") or raw_dnssec.get("dnssec_state") == "bogus":
+        # Bogus: has_dnssec is False because the DNSKEY query failed, which
+        # is not the zone being unsigned.
         dnssec_ok = None
     else:
         dnssec_ok = (
             raw_dnssec.get("has_dnssec", False)
-            and raw_dnssec.get("has_ds", False)
+            # The AD flag stands in for a DS record the direct queries could
+            # not fetch, the way the DNSSEC card reads it.
+            and (raw_dnssec.get("has_ds", False)
+                 or raw_dnssec.get("validated_by_resolver", False))
             and raw_dnssec.get("chain_valid") is not False
         )
     result["dnssec_validated"] = dnssec_ok
@@ -4233,7 +4345,44 @@ def _raw_check_dane(domain: str, raw_results: Dict[str, Any]) -> Dict[str, Any]:
                     "cert_data_short": cert_data[:16] + "..." if len(cert_data) > 16 else cert_data,
                     "raw": f"{usage} {selector} {mtype} {cert_data[:64]}...",
                 }
+                # RFC 6698 section 4.1: a usage, selector or matching type
+                # the client does not understand, or malformed comparison
+                # data, makes the record unusable. A digest of the wrong
+                # length can never match a certificate.
+                problems = []
+                if usage not in USAGE_NAMES:
+                    problems.append(f"certificate usage {usage} is not one senders understand")
+                if selector not in SELECTOR_NAMES:
+                    problems.append(f"selector {selector} is not one senders understand")
+                if mtype not in MATCHING_NAMES:
+                    problems.append(f"matching type {mtype} is not one senders understand")
+                else:
+                    _want = {1: 32, 2: 64}.get(mtype)
+                    _got = len(rdata.cert)
+                    if _want and _got != _want:
+                        problems.append(
+                            f"a {MATCHING_NAMES[mtype]} digest is {_want} bytes and "
+                            f"this one is {_got}")
+                    elif not _got:
+                        problems.append("the certificate data is empty")
+                rec_info["malformed"] = "; ".join(problems) or None
+                # RFC 7672 section 3.1.3: SMTP clients may treat the PKIX
+                # usages as unusable, so they do not count as protection.
+                rec_info["usable"] = not problems and usage in (2, 3)
                 host_result["records"].append(rec_info)
+                if problems:
+                    _add_issue(
+                        "error",
+                        f"Unusable TLSA record on {mx_host}",
+                        f"A TLSA record at {query_name} ({usage} {selector} {mtype}) cannot "
+                        f"be used: {rec_info['malformed']}. RFC 6698 section 4.1 has senders "
+                        "treat such a record as unusable, so it can never match the mail "
+                        "server's certificate.",
+                        f"Replace the TLSA record for {mx_host} with a correct one. The usual "
+                        "form is usage 3 (DANE-EE), selector 1 (SPKI), matching type 1 "
+                        "(SHA-256), followed by the 32-byte SHA-256 digest of the server's "
+                        "public key.",
+                    )
 
                 # Per-record warnings
                 if usage in (0, 1):
@@ -4241,7 +4390,8 @@ def _raw_check_dane(domain: str, raw_results: Dict[str, Any]) -> Dict[str, Any]:
                         "warning",
                         f"PKIX usage ({USAGE_NAMES[usage]}) on {mx_host}",
                         f"TLSA usage {usage} ({USAGE_NAMES[usage]}) relies on the CA PKI system. "
-                        "RFC 7672 recommends usage 2 (DANE-TA) or 3 (DANE-EE) for SMTP.",
+                        "RFC 7672 recommends usage 2 (DANE-TA) or 3 (DANE-EE) for SMTP, "
+                        "and section 3.1.3 lets a sending server treat this record as unusable.",
                         f"Change the TLSA record for {mx_host} to usage 3 (DANE-EE) with selector 1 (SPKI).",
                     )
                 if mtype == 0:
@@ -4255,6 +4405,7 @@ def _raw_check_dane(domain: str, raw_results: Dict[str, Any]) -> Dict[str, Any]:
 
             if host_result["records"]:
                 host_result["found"] = True
+                host_result["usable"] = any(r["usable"] for r in host_result["records"])
                 result["has_tlsa"] = True
                 result["mx_hosts_with_tlsa"] += 1
 

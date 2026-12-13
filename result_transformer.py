@@ -9100,7 +9100,8 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
     # timeout on both attempts), so has_dnssec=False here is not a real
     # negative answer. Reporting it as "not configured" told a signed and
     # anchored domain it had no DNSSEC, off the back of one failed query.
-    if raw.get("lookup_failed"):
+    # A confirmed bogus zone is a finding, whatever the DNSKEY query did.
+    if raw.get("lookup_failed") and raw.get("dnssec_state") != "bogus":
         return _lookup_unavailable_card("DNSSEC", raw, "DNSSEC records", pill_label="Not confirmed")
 
     has_dnssec = raw.get("has_dnssec", False)
@@ -9199,11 +9200,22 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
         details.append({"type": "warning", "text": "No DS record at parent zone (chain may not validate)"})
 
     # Show algorithms
+    # No algorithm validators accept: every one is deprecated or rarely
+    # implemented, so they treat the zone as unsigned.
+    no_usable_algo = bool(algorithms) and all(
+        a.get("deprecated") or a.get("unsupported") for a in algorithms)
     for algo in algorithms:
         if algo.get("deprecated"):
             details.append({"type": "error", "text": f"Algorithm {algo['number']}: {algo['name']}"})
         elif algo.get("legacy"):
             details.append({"type": "warning", "text": f"Algorithm {algo['number']}: {algo['name']}"})
+        elif algo.get("unsupported"):
+            details.append({
+                "type": "warning" if no_usable_algo else "info",
+                "text": f"Algorithm {algo['number']}: {algo['name']}. Few resolvers implement it"
+                        + (", and those that do not treat the zone as unsigned"
+                           if no_usable_algo else ""),
+            })
         else:
             details.append({"type": "good", "text": f"Algorithm {algo['number']}: {algo['name']}"})
 
@@ -9214,7 +9226,10 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
             details.append(_issue_to_detail(issue))
 
     # Verdict
-    if algorithms:
+    if no_usable_algo:
+        verdict = ("Signed, but only with an algorithm resolvers do not accept (algorithm "
+                   + ", ".join(str(a["number"]) for a in algorithms) + ")")
+    elif algorithms:
         algo_names = [a["name"].split(" (")[0] for a in algorithms]
         verdict = f"DNS records cryptographically signed ({', '.join(algo_names)})"
     else:
@@ -9222,8 +9237,11 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
 
     # signed_unanchored: DNSKEY published but no DS at parent. Effectively
     # insecure for end users behind validating resolvers, so render with
-    # warn status and a distinct pill — never green.
-    if dnssec_state == "signed_unanchored":
+    # warn status and a distinct pill — never green. Not when a validating
+    # resolver set the AD flag: the chain validated, so a DS record exists
+    # and this audit only failed to fetch it.
+    unanchored = dnssec_state == "signed_unanchored" and not validated_by_resolver
+    if unanchored:
         verdict = "DNSKEY published but unanchored (no DS at parent)"
 
     # Downgrade status if issues exist. AD-bit corroboration keeps the
@@ -9232,7 +9250,7 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
         status = "fail"
     elif chain_valid is False:
         status = "fail"
-    elif dnssec_state == "signed_unanchored":
+    elif unanchored:
         status = "warn"
     elif not has_ds and not validated_by_resolver:
         status = "warn"
@@ -9240,6 +9258,33 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
     fix = _first_fix(issues)
     if not fix and not has_ds and not validated_by_resolver:
         fix = "Add a DS record at your domain registrar to complete the DNSSEC chain of trust."
+    # A pass card carries no fix: the AD flag note's "no action needed" is
+    # already an info line above.
+    if status == "pass":
+        fix = None
+
+    if status == "pass":
+        explanation = (
+            "DNSSEC is on. Resolvers that check signatures can confirm your DNS answers "
+            "were not altered."
+        )
+    elif no_usable_algo or raw.get("ds_digest_unsupported"):
+        explanation = (
+            "The zone is signed, but only with an algorithm or DS digest that resolvers do "
+            "not support or no longer accept. They treat it as unsigned, so it gets none of "
+            "DNSSEC's protection."
+        )
+    elif chain_valid is not False and (has_ds or validated_by_resolver):
+        # The chain validates. What is weak is an algorithm or a digest.
+        explanation = (
+            "DNSSEC is on, but it uses an algorithm or digest that is being retired. "
+            "Resolvers that have already dropped it treat the zone as unsigned."
+        )
+    else:
+        explanation = (
+            "The zone is signed, but resolvers cannot verify it yet, so it gets none of "
+            "DNSSEC's protection."
+        )
 
     result = {
         "name": "DNSSEC",
@@ -9249,19 +9294,13 @@ def _transform_dnssec_card(raw: Dict, domain: str = "") -> Dict:
         "configured": True,
         # A DS mismatch or an unanchored signed zone lands here as fail or
         # warn, and gets none of the protection the pass sentence promises.
-        "explanation": (
-            "DNSSEC is on. Resolvers that check signatures can confirm your DNS answers "
-            "were not altered."
-            if status == "pass" else
-            "The zone is signed, but resolvers cannot verify it yet, so it gets none of "
-            "DNSSEC's protection."
-        ),
+        "explanation": explanation,
         "details": details,
         "fix": fix,
         "fix_records": None,
         "ttl_info": format_ttl(raw.get("ttl")),
     }
-    if dnssec_state == "signed_unanchored":
+    if unanchored:
         result["pill_label"] = "Signed but unanchored"
     return result
 
@@ -9449,8 +9488,14 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
     # signed domain on an unsigned MX host that its chain was valid.
     if has_tlsa:
         found = [hr for hr in tlsa_records if hr.get("found")]
-        validated = [hr["mx_host"] for hr in found if hr.get("validated")]
+        # Protected: the answer validates and at least one record in it is
+        # one a sender can use (RFC 7672 section 2.2). A result stored
+        # before the usable field reads as usable.
+        validated = [hr["mx_host"] for hr in found
+                     if hr.get("validated") and hr.get("usable", True)]
         unvalidated = [hr["mx_host"] for hr in found if not hr.get("validated")]
+        unusable = [hr["mx_host"] for hr in found
+                    if hr.get("validated") and not hr.get("usable", True)]
         missing = [hr["mx_host"] for hr in tlsa_records
                    if not hr.get("found") and not hr.get("error")]
         details = []
@@ -9459,7 +9504,9 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
                 ok = bool(hr.get("validated"))
                 for rec in hr.get("records", []):
                     details.append({
-                        "type": "good" if ok else "info",
+                        "type": ("error" if rec.get("malformed")
+                                 else "warning" if rec.get("usable") is False
+                                 else "good" if ok else "info"),
                         "text": f"{hr['mx_host']}: {rec['usage_name']}, {rec['selector_name']}, {rec['matching_type_name']}"
                     })
                 details.append(
@@ -9482,8 +9529,9 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
                 ("This domain's zone is signed but has no DS record at the parent"
                  if _unanchored else "This domain's zone is not DNSSEC-signed")
                 + ", so its MX records are not authenticated and an attacker on the path "
-                "could redirect mail to other hosts. The TLSA records above still protect "
-                "mail that reaches these MX hosts."
+                "could redirect mail to other hosts."
+                + (" The TLSA records above still protect mail that reaches these MX hosts."
+                   if validated else "")
             )})
         elif dnssec_ok:
             details.append({"type": "good", "text": "This domain's MX records are DNSSEC-signed, so they cannot be forged to redirect mail"})
@@ -9493,17 +9541,34 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
                 details.append(_issue_to_detail(issue))
 
         _n = len(validated)
-        if unvalidated and not validated:
+        _malformed_hosts = [hr["mx_host"] for hr in found
+                            if any(r.get("malformed") for r in hr.get("records", []))]
+        if unvalidated and not validated and not unusable:
             status = "warn"
             verdict = "TLSA present but not DNSSEC validated"
-        elif unvalidated:
+        elif not validated:
             status = "warn"
-            verdict = f"DANE-protected on {_n}/{mx_checked} MX hosts, TLSA not validated on {len(unvalidated)}"
+            # Malformed records can never be used. The PKIX usages are ones
+            # a sender may ignore (RFC 7672 section 3.1.3), not must.
+            verdict = ("TLSA records published, but none that senders can use"
+                       if _malformed_hosts else
+                       "TLSA records published, but senders may ignore them")
+        elif unvalidated or unusable:
+            status = "warn"
+            verdict = f"DANE-protected on {_n}/{mx_checked} MX hosts" + (
+                f", TLSA not validated on {len(unvalidated)}" if unvalidated else "") + (
+                f", TLSA not usable on {len(unusable)}" if unusable else "")
         else:
             status = "pass"
             if any(i.get("severity") == "warning" for i in issues) or mx_with_tlsa < mx_checked:
                 status = "warn"
             verdict = f"DANE-protected ({_n}/{mx_checked} MX hosts)"
+        # A record that can never match is a broken record.
+        _errors = [i for i in issues if i.get("severity") == "error"]
+        if _errors:
+            status = "fail"
+            if validated and not (unvalidated or unusable):
+                verdict += ", with a TLSA record that cannot be used"
 
         if unvalidated:
             explanation = (
@@ -9518,6 +9583,19 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
                 "its DS record, or ask the operator of that host to. The TLSA records already "
                 "published take effect once they validate."
             )
+        elif unusable:
+            explanation = (
+                f"TLSA records are published for {', '.join(unusable)}, but none of them is "
+                + ("one a sending server can use. "
+                   if any(h in _malformed_hosts for h in unusable) else
+                   "one a sending server has to use: section 3.1.3 lets senders treat the "
+                   "PKIX usages (0 and 1) as unusable. ")
+                + "DANE (<a href=\"https://datatracker.ietf.org/doc/html/rfc7672\" target=\"_blank\" rel=\"noopener\">RFC 7672</a>) "
+                "section 2.2 has a sender that finds no usable TLSA record still require TLS "
+                "but not check the certificate, so DANE does not authenticate "
+                f"{'that host' if len(unusable) == 1 else 'those hosts'}."
+            )
+            fix = _first_fix(_errors) or _first_fix(issues)
         else:
             explanation = (
                 "DANE (<a href=\"https://datatracker.ietf.org/doc/html/rfc7672\" target=\"_blank\" rel=\"noopener\">RFC 7672</a>) is configured: "
@@ -9525,7 +9603,7 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
                 "mail servers that implement RFC 7672 can verify your mail server's TLS certificate "
                 "through those records, independent of the public CA trust model."
             )
-            fix = _first_fix(issues)
+            fix = _first_fix(_errors) or _first_fix(issues)
             if not fix and missing:
                 fix = f"Add TLSA records for: {', '.join(missing)}"
 
