@@ -11,6 +11,7 @@ import ipaddress
 import logging
 import os
 import re
+from urllib.parse import unquote
 import secrets
 import threading as _ct_threading
 import time
@@ -550,10 +551,18 @@ def _check_report_authorization(domain: str, raw_dmarc: Dict, tree_walk_result: 
             # RFC 7489 allows an optional !size modifier on a report URI.
             # It is part of the URI, not part of the address, so strip it
             # before the domain is read or the org domain never matches.
-            email = addr.removeprefix("mailto:").removeprefix("MAILTO:").split("!", 1)[0]
+            if addr[:7].lower() == "mailto:":
+                addr = addr[7:]
+            # A mailto: URI may carry a query (RFC 6068: ?subject=...), which
+            # is not part of the address. Read as part of the host it made
+            # the domain's own mailbox an "unauthorized external host" (#355).
+            email = unquote(addr.split("?", 1)[0].split("!", 1)[0])
             if "@" not in email:
                 continue
-            dest_domain = email.split("@", 1)[1].lower().rstrip(".")
+            dest_domain = email.rsplit("@", 1)[1].lower().rstrip(".")
+            if not re.fullmatch(r"(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}",
+                                dest_domain):
+                continue
 
             is_external = _is_external_destination(dest_domain, org_domain)
 
@@ -592,9 +601,23 @@ def _check_report_authorization(domain: str, raw_dmarc: Dict, tree_walk_result: 
             auth_fqdn = _auth_fqdn(dest)
             try:
                 txt_records = _lookup_txt(auth_fqdn, raise_on_failure=True)
-                dest["authorized"] = any(
-                    is_dmarc_version_tag(r) for r in txt_records
-                )
+                _auth = [r for r in txt_records if is_dmarc_version_tag(r)]
+                dest["authorized"] = bool(_auth)
+                # RFC 9990 section 4: the confirming record may name an
+                # override URI, and when its host is again a different
+                # domain the receiver "MUST NOT generate a report" to
+                # either address.
+                for _r in _auth:
+                    for _k, _v in ((p.partition("=")[0].strip().lower(),
+                                    p.partition("=")[2]) for p in _r.split(";")):
+                        if _k != dest["type"]:
+                            continue
+                        for _u in _v.split(","):
+                            _h = unquote(_u.strip().split("?", 1)[0].split("!", 1)[0])
+                            _h = _h.rsplit("@", 1)[-1].lower().rstrip(".") if "@" in _h else ""
+                            if _h and _h != dest["domain"]:
+                                dest["authorized"] = False
+                                dest["override_elsewhere"] = _h
             except dns.exception.DNSException:
                 # The lookup itself failed (SERVFAIL, REFUSED, timeout).
                 # That is not the same as the destination having published
@@ -608,7 +631,10 @@ def _check_report_authorization(domain: str, raw_dmarc: Dict, tree_walk_result: 
         try:
             resolver.resolve(dest["domain"], "MX")
             dest["has_mx"] = True
-        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+        except dns.resolver.NXDOMAIN:
+            dest["has_mx"] = False
+            dest["exists"] = False
+        except dns.resolver.NoAnswer:
             dest["has_mx"] = False
         except dns.exception.DNSException:
             # A timeout or SERVFAIL says nothing about the MX record.
@@ -625,6 +651,19 @@ def _check_report_authorization(domain: str, raw_dmarc: Dict, tree_walk_result: 
     # the report reads the same way on every run.
     for dest in destinations:
         if not dest["is_external"]:
+            # A mailbox inside the domain needs no authorization, but a host
+            # that does not exist receives nothing (#355).
+            if dest.get("exists") is False:
+                issues.append({
+                    "severity": "warning",
+                    "issue": f"Report destination does not exist: {dest['domain']}",
+                    "plain_english": (
+                        f"{dest['domain']} does not exist in DNS, so reports sent to "
+                        f"{dest['address']} cannot be delivered."
+                    ),
+                    "fix": (f"Point {dest['type']} at a mailbox on a name that receives "
+                            "mail."),
+                })
             continue
         email = dest["address"]
         dest_domain = dest["domain"]
@@ -636,13 +675,21 @@ def _check_report_authorization(domain: str, raw_dmarc: Dict, tree_walk_result: 
                 "issue": f"External report destination not authorized: {email}",
                 "plain_english": (
                     f"Reports sent to {email} will be silently dropped. "
-                    f"RFC 9990 section 4 requires {dest_domain} to publish a TXT record at "
-                    f"{auth_fqdn} containing 'v=DMARC1' to authorize report delivery."
+                    + (f"The record at {auth_fqdn} redirects them to an address at "
+                       f"{dest['override_elsewhere']}, a different domain again, and RFC 9990 "
+                       "section 4 has receivers send nothing in that case."
+                       if dest.get("override_elsewhere") else
+                       f"RFC 9990 section 4 requires {dest_domain} to publish a TXT record at "
+                       f"{auth_fqdn} containing 'v=DMARC1' to authorize report delivery.")
                 ),
                 "fix": (
-                    f"Ask the administrator of {dest_domain} to add a TXT record at "
-                    f"{auth_fqdn} with value: v=DMARC1, or send reports to an "
-                    f"address at {domain} instead."
+                    (f"Ask the administrator of {dest_domain} to take the {dest['type']} "
+                     f"override out of the record at {auth_fqdn}, or point it at an "
+                     f"address on {dest_domain}."
+                     if dest.get("override_elsewhere") else
+                     f"Ask the administrator of {dest_domain} to add a TXT record at "
+                     f"{auth_fqdn} with value: v=DMARC1, or send reports to an "
+                     f"address at {domain} instead.")
                 ),
             })
         elif dest.get("authorization_check_failed"):
@@ -733,8 +780,12 @@ def _enrich_dmarc_inheritance(
       - is_subdomain: True
       - inheritance_method: "tree_walk" or "psl" (for transparency)
     """
-    if raw_dmarc.get("record"):
+    if raw_dmarc.get("record") and not raw_dmarc.get("multiple_records"):
         return  # Has its own record, no inheritance needed
+    # Two records at one name are all discarded (RFC 9989 section 4.10) and
+    # the walk goes on to the parent, so what the parent publishes applies.
+    # "record" holds the first duplicate, which used to end the search here
+    # and leave every surface saying no policy applies (#354).
 
     # A malformed record at this name does not stop inheritance. RFC 7489
     # section 6.6.3 and RFC 9989 section 4.10 discard records that fail the
@@ -7575,7 +7626,7 @@ def _build_resilience_analysis(
     # Check for inherited policy (set by _enrich_dmarc_inheritance)
     _inherited = (
         not dmarc_unavailable
-        and not raw_dmarc.get("record")
+        and (not raw_dmarc.get("record") or raw_dmarc.get("multiple_records"))
         and raw_dmarc.get("is_subdomain")
         and raw_dmarc.get("inherited_policy")
     )
@@ -7632,7 +7683,10 @@ def _build_resilience_analysis(
             "what to do with messages that fail SPF and DKIM. Receivers have no policy for "
             "mail that fails authentication for this domain."
         )
-    elif any(e.get("severity") == "error" for e in raw_dmarc.get("syntax_errors") or []):
+    elif (any(e.get("severity") == "error" for e in raw_dmarc.get("syntax_errors") or [])
+          or any(i.get("severity") == "error"
+                 and not (i.get("issue") or "").startswith("External report destination")
+                 for i in raw_dmarc.get("issues") or [])):
         # The DMARC card fails on these (a duplicated tag, an unreadable
         # separator, a character receivers cannot parse). Reading the policy
         # out of such a record said "DMARC is enforcing" beside a headline

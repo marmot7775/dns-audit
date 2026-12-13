@@ -458,6 +458,16 @@ def _route_name(vector_name: str) -> str:
     return _ROUTE_NAMES.get(vector_name, vector_name.lower())
 
 
+def _psd_on_ordinary_domain(raw: Dict) -> bool:
+    """psd=y on a name that is not a public suffix. Its subdomains stop
+    aligning with it and with each other, which a Pass card beside its own
+    "critical" warning did not say (#360)."""
+    if (raw.get("psd") or "").lower() != "y":
+        return False
+    ext = _tld_extract((raw.get("domain") or "").rstrip(".").lower())
+    return bool(ext.domain and (ext.suffix or ext.subdomain))
+
+
 def _registry_suffix(domain: str, source: Optional[str]) -> Optional[str]:
     """The public suffix a DMARC policy was inherited from, or None.
 
@@ -937,6 +947,9 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
                 line += (f" The policy found at {_sfx} belongs to the {_sfx} registry, "
                          "and only receivers on RFC 9989 apply it.")
             return line, "fail", "shield-x"
+        if dmarc_status == "fail" and dmarc.get("inherits_past_duplicates"):
+            return (f"Receivers ignore the DMARC records at this name and apply the policy "
+                    f"inherited from {dmarc.get('inherited_from')}.", "fail", "shield-x")
         if dmarc_status == "fail":
             # Multiple records, a malformed version tag (lowercase v=dmarc1)
             # or a record no parser can read: receivers discard it.
@@ -946,7 +959,7 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
             return verdict, "fail", "shield-x"
         if _quarantine_pct0:
             return verdict, "warn", "warning"
-        if (dmarc.get("reports_dropped") and dmarc_status == "warn"
+        if (dmarc.get("aggregate_reports_dropped") and dmarc_status == "warn"
                 and (_eff_policy != "none" or scope in INBOX_SCOPES)):
             # espn.com sends reports to disney.com, which has not authorized
             # them. The policy is in force; the reports are thrown away.
@@ -1470,13 +1483,22 @@ def _edit_dmarc_record(record: Optional[str], set_tags: Optional[Dict[str, str]]
     if kept_pct is not None:
         drop.discard("pct")
     parts = []
+    _seen: set = set()
     for part in record.split(";"):
         part = part.strip()
         if not part or "=" not in part:
             continue
         k, _, v = part.partition("=")
         k = k.strip().lower()
-        if k in drop:
+        if k in drop or k in _seen:
+            continue
+        _seen.add(k)
+        if (k in ("sp", "np") and k not in set_tags
+                and v.strip().lower() not in ("none", "quarantine", "reject")):
+            # An sp or np that is not a policy word makes receivers treat
+            # the whole record as p=none (RFC 9989 section 4.10.1). Every
+            # proposed record carried it forward, so publishing the
+            # suggestion left the record as it was (#351).
             continue
         if k in set_tags:
             v = set_tags.pop(k)
@@ -1960,6 +1982,26 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
     # it "covered" the protocol, so the card's own fix never reached the plan
     # and the np row offered a record that kept the fault (#362).
     _dmarc_broken_row = None
+    # An invalid sp= or np= beside a valid rua: receivers treat the record as
+    # p=none, and the only row was a low one with no record (#351).
+    if (dmarc.get("pill_label") == "Recovery" and dmarc.get("status") == "warn"
+            and dmarc.get("record") and domain):
+        _rec_tags = _parse_record_tags(dmarc["record"])
+        _bad = [t for t in ("sp", "np") if t in _rec_tags
+                and _rec_tags[t].lower() not in ("none", "quarantine", "reject")]
+        if _bad and _rec_tags.get("p", "").lower() in ("none", "quarantine", "reject"):
+            _names = " and ".join(f"{t}={_rec_tags[t]}" for t in _bad)
+            items.append({
+                "priority": "high", "protocol": "DMARC", "_kind": "dmarc_invalid_tag",
+                "action": f"Remove the invalid {_names} from your DMARC record",
+                "plain_head": ("One value in your DMARC record is not valid, so receivers "
+                               "treat the whole record as p=none."),
+                "impact": (f"With {_names} in the record, receivers apply p=none whatever "
+                           "p= says (RFC 9989 section 4.10.1), so forged mail is not blocked."),
+                "who": WHO_DNS_HOST,
+                "record": _edit_dmarc_record(dmarc["record"]),
+                "_dmarc_edit": {"remove": _bad},
+            })
     if (dmarc.get("status") == "fail" and dmarc.get("record")
             and dmarc.get("pill_label") != "Missing" and not dmarc.get("multiple_records")):
         _repaired = plan_records.dmarc_repair(dmarc["record"])
@@ -2679,9 +2721,12 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
     _inh_from = dmarc.get("inherited_from")
     if _inh_from:
         _parent_host = f"_dmarc.{_inh_from}"
-        _dmarc_rows = [i for i in items if i["protocol"] == "DMARC"]
+        # The row about duplicate records at this name stays as it is: that
+        # change is made here, not at the parent (#354).
+        _own_rows = [i for i in items if i.get("_kind") == "dmarc_multi"]
+        _dmarc_rows = [i for i in items if i["protocol"] == "DMARC" and i not in _own_rows]
         if _dmarc_rows and dmarc.get("effective_policy") == "reject":
-            items = [i for i in items if i["protocol"] != "DMARC"]
+            items = [i for i in items if i["protocol"] != "DMARC" or i in _own_rows]
             items.append({"priority": "low", "protocol": "DMARC",
                           "action": f"The policy is inherited from {_inh_from}, and changes are made there",
                           "plain_head": (f"Your policy comes from {_inh_from}, and it already asks "
@@ -3757,6 +3802,41 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
     # card said rua was missing because no tags were parsed. Like SPF, the
     # card carries no single record, no tag breakdown and no attack surface.
     _multiple = raw.get("multiple_records")
+    if _multiple and raw.get("is_subdomain") and raw.get("inherited_policy"):
+        # Receivers discard both records and walk up, so the parent's policy
+        # applies. Build the inherited card, then say what is wrong here.
+        _n = len(_multiple)
+        _host = f"_dmarc.{raw.get('domain', '')}"
+        _src = raw.get("inherited_from", "the organizational domain")
+        card = transform_dmarc({**raw, "multiple_records": None, "record": None},
+                               tree_walk, is_no_mail, scope=scope)
+        card.update({
+            "status": "fail",
+            "pill_label": "Multiple records",
+            "verdict": (f"{_n} DMARC records published, so receivers ignore them; inherited "
+                        f"{raw['inherited_policy']} from {_src} applies"),
+            "multiple_records": list(_multiple),
+            "inherits_past_duplicates": True,
+            "explanation": (
+                f"This name publishes <strong>{_n}</strong> DMARC records at "
+                f"<strong>{_e(_host)}</strong>. A receiver that finds more than one ignores "
+                f"them all and applies the policy inherited from {_e(_src)} instead. "
+                + (card.get("explanation") or "")
+            ),
+            "details": ([{"type": "error",
+                          "text": f"{_n} v=DMARC1 records published at {_host}"}]
+                        + [{"type": "info", "text": r} for r in _multiple]
+                        + (card.get("details") or [])),
+            "fix": (
+                f"Delete all but one of the DMARC records at <strong>{_e(_host)}</strong>, "
+                "or delete them all if the inherited policy is the one you want."
+            ),
+            "deliverability": (
+                f"Receivers ignore the records at this name and apply the policy "
+                f"inherited from {_src}."
+            ),
+        })
+        return card
     if _multiple:
         _n = len(_multiple)
         _host = f"_dmarc.{raw.get('domain', '')}"
@@ -3883,6 +3963,11 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
     # an error; on this card it is a warning, on a copy of the issues.
     reports_dropped = any((i.get("issue") or "").startswith(_UNAUTHORIZED_REPORT_ISSUE)
                           for i in raw.get("issues", []))
+    # The headline speaks of "the reports it asks for", which is the aggregate
+    # reports: a ruf destination alone being unauthorized loses failure
+    # reports almost nobody sends (#355).
+    aggregate_dropped = any(d.get("type") == "rua" and d.get("authorized") is False
+                            for d in raw.get("report_destinations") or [])
     if reports_dropped:
         raw = {**raw, "issues": [
             {**i, "severity": "warning"}
@@ -4068,7 +4153,10 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
         if has_fatal_syntax or has_engine_errors:
             status = "fail"
         elif status == "pass" and (syntax or reports_dropped
+                                   or _psd_on_ordinary_domain(raw)
                                    or _report_uri_unusable(raw)
+                                   or any(d.get("exists") is False and d.get("type") == "rua"
+                                          for d in raw.get("report_destinations") or [])
                                    or (raw.get("t") == "y"
                                        and policy in ("reject", "quarantine"))):
             # A rua or ruf without mailto: gets no reports, and t=y asks
@@ -4440,6 +4528,13 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
 
     # For inherited policy, show the parent's record
     display_record = record
+    if inherited and not display_record and raw.get("inherited_record"):
+        # The record that applies, which is not always the first one the
+        # walk met: with records at two ancestor levels the organizational
+        # domain's is selected (RFC 9989 section 4.10.2), and showing the
+        # nearer one built the breakdown and the plan from the wrong record
+        # (#349).
+        display_record = raw["inherited_record"]
     if inherited and not display_record:
         # Pull record from tree walk steps
         for step in (tw.get("steps") or []):
@@ -4595,6 +4690,7 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
         # Some report destination has not authorized the reports, so they
         # are dropped while the policy still applies.
         "reports_dropped": reports_dropped,
+        "aggregate_reports_dropped": aggregate_dropped,
         "graded_for_scope": (scope if _p_none_for_delivery and status == "pass" else None),
     }
 
@@ -4754,6 +4850,11 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
     record_policy = policy
     if direct_policy:
         policy = direct_policy.lower()
+    elif raw.get("policy_recovery_applied"):
+        # An invalid p, sp or np beside a valid rua: receivers treat the
+        # whole record as p=none (RFC 9989 section 4.10.1), for the domain
+        # and for every name under it (#351).
+        policy, sp, np_val = "none", None, None
 
     # ── Vector 1: Direct Domain Spoofing ────────────────────
     # pct= scopes what fraction of failing mail the policy is even applied
@@ -4820,7 +4921,7 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
             "detail": f"An attacker could send an email appearing to be from ceo@{domain} to your employees requesting a wire transfer. No DMARC action is requested, so each receiver applies only its own filtering to mail that fails.",
         }
     vectors.append(v1)
-    policy = record_policy
+    policy = "none" if (raw.get("policy_recovery_applied") and not direct_policy) else record_policy
 
     # pct=0 applies to whichever policy a receiver picks, sp and np included
     # (RFC 7489 section 6.6.4): reject is treated as quarantine and quarantine
@@ -5423,11 +5524,12 @@ def _build_tag_entry(tag: str, value: str, present: bool, tags: Dict, policy: st
         if present:
             explanation = {
                 "y": (
-                    "This domain declares itself as a Public Suffix Domain (like .com or .co.uk). "
-                    "The DNS tree walk stops here and subdomains are treated as separate organizational "
-                    "domains that do not inherit this DMARC policy. If this domain is not a public "
-                    "suffix, remove psd=y, because its subdomains lose the policy they would "
-                    "otherwise inherit."
+                    "This domain declares itself a Public Suffix Domain (like .com or .co.uk). "
+                    "Subdomains with no record of their own still get this policy, but each "
+                    "name one label below becomes its own organizational domain (RFC 9989 "
+                    "section 4.10.2). Relaxed alignment between a subdomain and this domain, "
+                    "or between two subdomains, then stops working, so your own mail can "
+                    "fail DMARC. If this domain is not a public suffix, remove psd=y."
                 ),
                 "n": (
                     "Not a Public Suffix. Subdomains inherit policy normally. "
@@ -5659,9 +5761,11 @@ def _detect_dangerous_combinations(tags: Dict[str, str], policy: str, is_no_mail
             "level": "critical",
             "title": "Public Suffix declaration",
             "text": (
-                "This domain claims to be a Public Suffix Domain. If incorrect, the DNS tree walk "
-                "stops prematurely and subdomains lose policy inheritance entirely. This is likely a "
-                "misconfiguration. Set psd=n if this is a regular domain."
+                "This domain claims to be a Public Suffix Domain. Subdomains still get this "
+                "policy, but each one becomes its own organizational domain, so mail from a "
+                "subdomain no longer aligns with this domain or with a sibling under relaxed "
+                "alignment, and legitimate mail can fail DMARC. On an ordinary domain this is "
+                "a misconfiguration: remove psd=y or set psd=n."
             ),
             "tags": ["psd"],
         })
