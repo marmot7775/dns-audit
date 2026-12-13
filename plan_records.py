@@ -104,15 +104,17 @@ def parse_tags(rec: Optional[str]) -> List[tuple]:
 
 
 def dmarc_repair(rec: Optional[str]) -> Optional[str]:
-    """A DMARC record with two mechanical faults taken out: characters
-    receivers cannot parse (a non-breaking space) become ordinary spaces, and
-    a duplicated tag keeps its first value. None when neither fault is there,
+    """A DMARC record with its mechanical faults taken out: characters
+    receivers cannot parse (a non-breaking space) become ordinary spaces, a
+    duplicated tag keeps its first value, and an sp or np that is not a
+    policy word is dropped. None when neither fault is there,
     or when what is left is still not a record (no v=DMARC1 first, no p=)."""
     text = rec or ""
     clean = "".join(c if (" " <= c <= "~") else " " for c in text)
     pairs, seen, dropped = [], set(), False
     for k, v in parse_tags(clean):
-        if k in seen:
+        if k in seen or (k in ("sp", "np")
+                         and v.lower() not in ("none", "quarantine", "reject")):
             dropped = True
             continue
         seen.add(k)
@@ -401,6 +403,10 @@ def effective_levels(rec: Optional[str]) -> tuple:
     tags = {}
     for k, v in parse_tags(rec):
         tags.setdefault(k, v.lower())
+    if any(t in tags and tags[t] not in _POLICY_RANK for t in ("p", "sp", "np")):
+        # An invalid policy word: receivers treat the record as p=none at
+        # best (RFC 9989 section 4.10.1), so fixing it turns the policy on.
+        return (0, 0, 0)
     drop = 0.0
     if tags.get("t") == "y":
         drop = 1.0

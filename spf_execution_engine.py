@@ -350,6 +350,19 @@ def build_dmarc_evaluation(raw_dmarc: Dict, raw_spf: Dict,
 
     aspf = raw_dmarc.get("aspf") or "r"  # default relaxed
     adkim = raw_dmarc.get("adkim") or "r"  # default relaxed
+    if not dmarc_record:
+        # A name with no record of its own is governed by the record it
+        # inherits, alignment modes included (RFC 9989 sections 4.7 and
+        # 4.10.1). Reading the empty record always said relaxed (#359).
+        _inh = (raw_dmarc.get("inherited_record")
+                or (tree_walk or {}).get("effective_record") or "")
+        _inh_tags = {}
+        for _part in _inh.split(";"):
+            _k, _sep, _v = _part.partition("=")
+            if _sep:
+                _inh_tags.setdefault(_k.strip().lower(), _v.strip().lower())
+        aspf = _inh_tags.get("aspf") or "r"
+        adkim = _inh_tags.get("adkim") or "r"
 
     spf_alignment_mode = "strict" if aspf == "s" else "relaxed"
     dkim_alignment_mode = "strict" if adkim == "s" else "relaxed"
