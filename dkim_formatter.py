@@ -166,6 +166,76 @@ def _is_ed25519(sel: dict, key_analysis: dict) -> bool:
 # RFC 6376 section 3.6.1 defines rsa; RFC 8463 adds ed25519.
 KNOWN_KEY_TYPES = ("rsa", "ed25519")
 
+# RFC 6376 section 3.6.1: p= is a base64string (section 2.10), letters, digits,
+# "+" and "/" with up to two "=" of padding. Checked after the folding
+# whitespace is removed. Section 6.1.2 step 5: a key record that does not
+# adhere to the format MUST be ignored (PERMFAIL, key syntax error).
+_BASE64_KEY = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_QUOTE_CHARS = "\"'\u201c\u201d\u2018\u2019"
+
+# RFC 8301 section 3.2: verifiers MUST NOT consider signatures using RSA keys
+# of less than 1024 bits as valid.
+MIN_RSA_BITS = 1024
+
+
+# More than one key record at one selector name. Said on the named-selector
+# path and by discovery alike.
+DKIM_MULTIPLE_KEYS_TEXT = (
+    "{n} TXT records at {fqdn} carry a p= tag. "
+    "Receivers pick one and the choice is not yours to make, so "
+    "a signature made with the other key can fail. This audit "
+    "graded one of them. Publish one key per selector and "
+    "give a rotating key its own selector name."
+)
+
+
+def dkim_key_records(txts: List[str]) -> List[str]:
+    """The TXT strings at a selector name that are DKIM key records.
+
+    Chosen with parse_dkim_tags, not a substring test for "p=": section 3.2
+    allows whitespace around the "=", and a verification token that ends in
+    base64 padding, or a DMARC record, contains "p=" without being a key. A
+    key record carries a p tag, and its v=, when present, names DKIM. A v= that
+    is some other DKIM spelling (dkim1, DKIM2) stays a candidate so the card
+    can say what is wrong with it. A key receivers can use sorts first, so a
+    broken record published beside a working one does not hide it.
+    """
+    records = []
+    for txt in txts:
+        tags = parse_dkim_tags(txt)
+        names = [k for k, _ in tags]
+        if "p" not in names:
+            continue
+        version = next((v for k, v in tags if k == "v"), None)
+        if version is not None and not version.lower().startswith("dkim"):
+            continue
+        records.append(txt)
+    return sorted(records, key=lambda r: not dkim_key_usable(r))
+
+
+def dkim_key_usable(dkim_record: str) -> bool:
+    """True when a receiver can verify a signature against this key record.
+
+    The one test behind every "does this domain have working DKIM" answer
+    (card, resilience, DMARC evaluation, summary, vendor panel), so a key the
+    card fails cannot count as a DKIM path anywhere else. Not usable: a
+    revoked, missing or unreadable p=, an RSA key under 1024 bits (RFC 8301
+    section 3.2), and the record settings that make receivers discard or
+    ignore the key (dkim_record_problems: a repeated tag, a wrong v=, an
+    unknown k=, an s= without email, an h= without sha256).
+    """
+    analysis = analyze_dkim_key_strength(dkim_record)
+    if analysis["status"] == "invalid":
+        return False
+    if analysis["key_type"] == "RSA" and 0 < analysis["key_bits"] < MIN_RSA_BITS:
+        return False
+    problems = dkim_record_problems(dkim_record)
+    return not (problems["duplicate_tags"]
+                or problems["bad_version"] is not None
+                or problems["unknown_key_type"] is not None
+                or problems["excludes_email"] is not None
+                or problems["hashes"] is not None)
+
 
 def dkim_record_problems(dkim_record: str) -> Dict:
     """Key record settings that change what a receiver does with the key.
@@ -230,7 +300,9 @@ def analyze_dkim_key_strength(dkim_record: str) -> Dict:
     conditions: 'no_key' (no p= tag at all), 'revoked' (an empty p=, which is
     the only one that actually means revocation) and 'undecodable' (a p= that
     will not parse as a public key). Callers select their explanation on this
-    rather than assuming a revocation.
+    rather than assuming a revocation. A fourth reason, 'malformed', is a p=
+    with characters base64 does not have: junk inside the key, or quotation
+    marks published as part of the value.
     """
     result = {
         'key_type': 'Unknown',
@@ -255,6 +327,30 @@ def analyze_dkim_key_strength(dkim_record: str) -> Dict:
         result['status'] = 'invalid'
         result['reason'] = 'revoked'
         result['warning'] = 'Empty public key (p=): this key is revoked'
+        return result
+
+    # base64.b64decode drops characters outside the alphabet unless told to
+    # validate, so a key with junk in it, or one published with its quotation
+    # marks as data, decoded to a healthy 2048-bit key. A receiver that follows
+    # section 6.1.2 ignores the record.
+    if not _BASE64_KEY.fullmatch(key_data):
+        result['status'] = 'invalid'
+        result['reason'] = 'malformed'
+        _whole = (dkim_record or "").strip()
+        if _whole[:1] in _QUOTE_CHARS or _whole[-1:] in _QUOTE_CHARS:
+            result['warning'] = (
+                'The record is published with quotation marks as part of its '
+                'value, so receivers cannot read the key. Remove the quotation '
+                'marks from the value at your DNS host'
+            )
+        else:
+            _bad = sorted(set(re.sub(r"[A-Za-z0-9+/=]", "", key_data)))
+            result['warning'] = (
+                'The p= value has characters a DKIM key cannot contain'
+                + (f" ({' '.join(_bad[:5])})" if _bad else " (an = sign inside the key)")
+                + ', so receivers ignore the key. Republish it exactly as your '
+                'email provider gives it'
+            )
         return result
 
     # Check Ed25519 (all records have a non-empty p= at this point).

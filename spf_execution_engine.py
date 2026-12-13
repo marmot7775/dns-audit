@@ -322,11 +322,16 @@ def build_dmarc_evaluation(raw_dmarc: Dict, raw_spf: Dict,
     # --- DKIM result ---
     # A revoked key (empty p=) is published but signs nothing, so it is no
     # DKIM path. The DKIM card and the resilience block already split them.
-    from result_transformer import _split_dkim_selectors
-    found_selectors, _revoked = _split_dkim_selectors(
-        (raw_dkim.get("found_selectors") or []) if raw_dkim else [])
+    # Neither is a live key the DKIM card fails as unusable (it does not
+    # decode, it is under 1024 bits, receivers ignore the record).
+    from result_transformer import _split_dkim_selectors, _usable_dkim_selectors
+    _all_found = (raw_dkim.get("found_selectors") or []) if raw_dkim else []
+    _live, _revoked = _split_dkim_selectors(_all_found)
+    found_selectors = _usable_dkim_selectors(_all_found)
     if found_selectors:
         dkim_result = "configured"
+    elif _live:
+        dkim_result = "no usable key"
     elif not dkim_confirmed:
         dkim_result = "not confirmed"
     else:

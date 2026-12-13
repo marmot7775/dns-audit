@@ -2646,10 +2646,13 @@ def _about_page(data, S, number=7):
     # DKIM without a selector ran its lookups; the name just cannot be
     # enumerated. "The lookup did not complete" was false for it, and its
     # pill says "Not confirmed", so it gets its own line.
+    # A DKIM search that stopped early (out of time, lookups unanswered or
+    # failed) did not complete, so it is listed with the lookups that did not.
     _not_enumerable = [c["name"] for c in _cards if c.get("status") == "unavailable"
-                       and c.get("unavailable_kind") == "not_enumerable"]
+                       and c.get("unavailable_kind") == "not_enumerable"
+                       and c.get("discovery") != "incomplete"]
     _not_checked = [c["name"] for c in _cards if c.get("status") == "unavailable"
-                    and c.get("unavailable_kind") != "not_enumerable"]
+                    and c["name"] not in _not_enumerable]
     details = [
         ("Domain audited", domain),
         ("Date and time", now),
