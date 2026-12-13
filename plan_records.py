@@ -421,6 +421,44 @@ def effective_levels(rec: Optional[str]) -> tuple:
     return tuple(max(lv - drop, 0) for lv in levels)
 
 
+def pct_kept_note(pct: int) -> str:
+    """The note under a proposed DMARC record that keeps the published pct."""
+    return (f"This record keeps pct={pct} as published, so the policy still applies "
+            f"to the same share of failing mail. If you have already removed pct, "
+            f"leave it out here too.")
+
+
+def pct_dropped_note(pct: int) -> str:
+    """The note under a proposed DMARC record that leaves out a pct below 100."""
+    return (f"This record drops pct={pct}. Receivers that still read pct (RFC 7489) "
+            f"then apply the policy to all failing mail, not {pct}% of it.")
+
+
+_PCT_KEPT_NOTE_RE = re.compile(
+    re.escape(pct_kept_note(0)).replace("pct=0", r"pct=(\d+)"))
+
+
+def _notes_match_value(entry: Dict) -> None:
+    """Reword a "keeps pct" note on a step whose value has no pct. The note
+    comes from one row and the value from every row folded into the step, so
+    a row that removes pct left the note saying the opposite of the value."""
+    if entry.get("protocol") != "DMARC" or not entry.get("value"):
+        return
+    if "pct" in dict(parse_tags(entry["value"])):
+        return
+    notes, dropped = [], None
+    for note in entry["notes"]:
+        m = _PCT_KEPT_NOTE_RE.search(note)
+        if m:
+            dropped = int(m.group(1))
+            note = (note[:m.start()] + note[m.end():]).strip()
+        if note and note not in notes:
+            notes.append(note)
+    if dropped is not None:
+        notes.append(pct_dropped_note(dropped))
+    entry["notes"] = notes
+
+
 def is_under(host: str, domain: str) -> bool:
     """True when ``host`` is ``domain`` or a name under it."""
     h = (host or "").lower().rstrip(".")
@@ -594,6 +632,7 @@ def build_change_set(items: List[Dict], editors: Dict[str, Callable],
     for n, e in enumerate(entries, 1):
         e["step"] = n
         e.pop("_edit", None)
+        _notes_match_value(e)
         if e["enforcing"]:
             e["hold"] = ENFORCE_HOLD
         else:
