@@ -1679,6 +1679,8 @@ async function retryCt(data, automatic) {
         if (wasOpen) setCardExpanded(fresh, true);
         if (hadFocus) fresh.querySelector('.result-header').focus({ preventScroll: true });
         refreshStatusCounts(data);
+        // The summary and plan were built before this answer came in.
+        if (card.status === 'warn' || card.status === 'fail') _ctRetryNote(_ctCardEl(), '<p class="ct-retry-text">Checked just now. The summary and plan above were written before this answer. Run the audit again to bring it in.</p>');
         _ctLateNote(card);
         showToast('Certificate Transparency checked');
         return;
