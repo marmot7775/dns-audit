@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import tempfile
+from urllib.parse import quote
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -260,10 +261,27 @@ METRIC_COLORS = {
 # Utilities
 # ================================================================
 
+def _anchor_text(m):
+    """An anchor as print. A link to this site's own pages (the articles)
+    keeps its address in parentheses; an RFC or other outside reference is
+    findable by the name already in the text, and stays as it was."""
+    href, text = m.group(1).strip(), m.group(2)
+    if href.startswith("/") and not href.startswith("//"):
+        href = "https://dns-audit.com" + href
+    if not href.startswith("https://dns-audit.com/") or href in text:
+        return text
+    return f"{text} ({href})"
+
+
 def _strip_html(t):
     if not t:
         return ""
     t = re.sub(r"<br\s*/?>", "\n", t, flags=re.IGNORECASE)
+    # A link keeps its address. Card explanations point at the site's
+    # articles, and stripping the tag left "DANE for email in 2026 covers
+    # ..." on paper with no way to find it.
+    t = re.sub(r"<a\b[^>]*?\bhref=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", _anchor_text, t,
+               flags=re.IGNORECASE | re.DOTALL)
     t = re.sub(r"<[^>]+>", "", t)
     for old, new in [("&amp;","&"),("&lt;","<"),("&gt;",">"),("&quot;",'"'),("&#39;","'")]:
         t = t.replace(old, new)
@@ -281,10 +299,40 @@ def _audit_time(data):
             when = None
     return (when or datetime.now(timezone.utc)).strftime("%B %d, %Y at %H:%M UTC")
 
+def _drawable_codepoints():
+    """Code points both embedded faces can draw, or None on the built-in
+    fallback faces, where nothing is known about coverage."""
+    try:
+        sets = [set(pdfmetrics.getFont(FONTS[k]).face.charToGlyph) for k in ("sans", "mono")]
+    except Exception:
+        return None
+    return sets[0] & sets[1]
+
+
+_DRAWABLE = _drawable_codepoints()
+# Set on a face that has them by _glyphs, after _safe has run.
+_ALWAYS_DRAWN = {0x2713, 0x2717, 0x0A, 0x0D, 0x09, 0xA0}
+
+
+def _visible(t):
+    """Replace a character the report's faces cannot draw with its escape.
+
+    A rua address in Chinese printed as nothing at all, so the record on
+    paper was shorter than the record published and the reader could not
+    tell. An escape such as \\u62a5 shows that something is there.
+    """
+    if _DRAWABLE is None or t.isascii():
+        return t
+    return "".join(
+        ch if (ord(ch) in _DRAWABLE or ord(ch) in _ALWAYS_DRAWN)
+        else (f"\\u{ord(ch):04x}" if ord(ch) <= 0xFFFF else f"\\U{ord(ch):08x}")
+        for ch in t)
+
+
 def _safe(t):
     if not t:
         return ""
-    return str(t).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+    return _visible(str(t)).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
 
 def _get_check(data, name):
     for c in data.get("checks", []):
@@ -402,13 +450,38 @@ class _PageTpl:
         # Footer on every page
         c.setFont(FONTS["sans"], 8)
         c.setFillColor(TEXT_TER)
-        c.drawString(54, 28, f"dns-audit.com  |  {self.domain}  |  {self.ts}")
-        c.drawRightString(w - 54, 28, f"Page {doc.page}")
+        page_label = f"Page {doc.page}"
+        # A long domain used to overprint the page number and run off the
+        # page. The line is measured, and the domain is shortened to fit.
+        room = (w - 108) - c.stringWidth(page_label, FONTS["sans"], 8) - 14
+        keep = len(self.domain)
+        line = f"dns-audit.com  |  {self.domain}  |  {self.ts}"
+        while keep > 8 and c.stringWidth(line, FONTS["sans"], 8) > room:
+            keep -= 1
+            line = f"dns-audit.com  |  {self.domain[:keep].rstrip('.')}...  |  {self.ts}"
+        c.drawString(54, 28, line)
+        c.drawRightString(w - 54, 28, page_label)
         # Thin top line (not on cover page)
         if doc.page > 1:
             c.setStrokeColor(BORDER)
             c.setLineWidth(0.5)
             c.line(54, h - 40, w - 54, h - 40)
+
+
+class _WholeRowTable(Table):
+    """A table that breaks between rows, not inside one.
+
+    Records to change holds values a reader copies. With splitInRow the
+    MTA-STS policy file and its URL were cut in two across a page break.
+    A row taller than a page still has to split, or ReportLab raises
+    LayoutError (tests/test_pdf_tall_cells.py), so only that case does.
+    """
+    _TALL = 7.0 * inch
+
+    def split(self, availWidth, availHeight):
+        heights = [h for h in (getattr(self, "_rowHeights", None) or []) if h]
+        self.splitInRow = 1 if (heights and max(heights) > self._TALL) else 0
+        return super().split(availWidth, availHeight)
 
 
 # ================================================================
@@ -437,6 +510,18 @@ def _headline(es: dict) -> str:
     the run did not check.
     """
     return es.get("headline") or es.get("verdict") or ""
+
+
+def _counts_hidden(es: dict) -> bool:
+    """Whether page 1 leaves the tier counts out, as the web headline does:
+    the headline already ends "Nothing to fix.", or a lookup failed and the
+    audit could not rank anything. A result from before the server computed
+    it gets the same rule applied here."""
+    if isinstance(es.get("hide_counts"), bool):
+        return es["hide_counts"]
+    return bool(es.get("biggest_risk_severity") == "unknown"
+                or (es.get("biggest_risk") or "").startswith("This audit could not read")
+                or re.search(r"Nothing to fix\.?$", es.get("headline") or es.get("verdict") or ""))
 
 
 def _do_first(data):
@@ -694,7 +779,7 @@ def _cover_page(data, S):
     # roadmap. The fixes themselves follow in What to do, written out in
     # full, so this page no longer lists the first few a second time. What
     # stays is the sentence that stands in when there is nothing to list.
-    bar = _tier_bar(data, S)
+    bar = None if _counts_hidden(es) else _tier_bar(data, S)
     if bar:
         els.append(bar)
         els.append(Spacer(1, SP_MD))
@@ -793,7 +878,8 @@ def _technical_summary(data, S):
                       sp.get("color", "red"), detail=sp.get("detail", "")),
          # Coverage is a count of what is adopted, not a defect: primary
          # when assessable, neutral when not. pc["color"] is no longer read.
-         _metric_cell("Records published", f"{pc_conf} of {pc_total}",
+         _metric_cell("Records published",
+                      f"{pc_conf} of {pc_total}" if pc_total else "n/a",
                       "blue" if pc_total else "neutral", detail=pc_detail)],
     ], colWidths=[3.25*inch]*2)
     metrics.setStyle(TableStyle([
@@ -1089,7 +1175,7 @@ def _change_set_block(data, S):
             _rc_value_cell(e, S),
         ])
     widths = [0.45*inch, 0.85*inch, 0.75*inch, 1.7*inch, 2.75*inch]
-    table = Table(rows, colWidths=widths, repeatRows=1)
+    table = _WholeRowTable(rows, colWidths=widths, repeatRows=1)
     table.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("BACKGROUND", (0, 0), (-1, 0), NEUTRAL_BG),
@@ -2457,6 +2543,65 @@ def _migration_page(data, S, number=6):
 # Final page: About This Report
 # ================================================================
 
+def _ran(data):
+    """Names of the checks this report read: in the result, lookup completed
+    (DKIM without a selector ran its lookups, so it counts)."""
+    return {c.get("name") for c in data.get("checks", []) or []
+            if c.get("name") and (c.get("status") != "unavailable"
+                                  or c.get("unavailable_kind") == "not_enumerable")}
+
+
+def _about_banner(data):
+    """The line under the brand. It names DMARC only when DMARC was read: a
+    DNS security report said "DMARC audited" beside a page 1 that made no
+    claim about it."""
+    if "DMARC" in _ran(data):
+        return "DMARC audited against RFC 9989 and 9990"
+    label = SCOPE_LABELS.get(data.get("scope") or "complete", "Full audit")
+    return f"{label} report"
+
+
+def _methodology(data):
+    """What this report did, built from the checks it ran. A scoped report
+    must not describe a tree walk or a policy fetch it never made."""
+    ran = _ran(data)
+    fetches = [text for name, text in (
+        ("MTA-STS", "the MTA-STS policy file"),
+        ("BIMI", "the BIMI logo"),
+        ("Certificate Transparency", "certificate records from crt.sh"),
+    ) if name in ran]
+    if len(fetches) > 1:
+        fetched = ", ".join(fetches[:-1]) + (", and " if len(fetches) > 2 else " and ") + fetches[-1]
+    else:
+        fetched = "".join(fetches)
+    out = ["This report was generated from live DNS queries"
+           + (f", plus HTTPS fetches of {fetched}." if fetched else ".")]
+    if "DMARC" in ran:
+        out.append("DMARC policy discovery implements the DNS tree walk per RFC 9989 "
+                   "section 4.10.")
+    if "SPF" in ran:
+        out.append("SPF evaluation tracks lookup counts against the RFC 7208 10-lookup "
+                   "limit including void lookup detection.")
+    if "DANE" in ran:
+        out.append("DANE validation checks TLSA records per RFC 7672 with DNSSEC "
+                   "dependency verification.")
+    return " ".join(out)
+
+
+def _retest_url(data):
+    """The link that reruns this audit: its scope, and its selector when one
+    was named. Without them an Inbox readiness run with a selector re-tested
+    as a Full audit with none. app.js reads ?scope= and ?sel=."""
+    url = f"https://dns-audit.com/?d={quote(str(data.get('domain', '')), safe='.-')}"
+    scope = data.get("scope") or "complete"
+    if scope != "complete":
+        url += f"&scope={quote(str(scope), safe='')}"
+    sel = data.get("dkim_selector")
+    if sel and re.fullmatch(r"[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})*", str(sel)):
+        url += f"&sel={sel}"
+    return url
+
+
 def _about_page(data, S, number=7):
     """Build the About This Report final page."""
     domain = data.get("domain", "unknown")
@@ -2475,7 +2620,7 @@ def _about_page(data, S, number=7):
         ),
         Spacer(1, SP_XS),
         Paragraph(
-            '<font size="10" color="#2dd4bf">DMARC audited against RFC 9989 and 9990</font>',
+            f'<font size="10" color="#2dd4bf">{_safe(_about_banner(data))}</font>',
             ParagraphStyle("BR2", fontName=FONTS["sans"], alignment=TA_CENTER, leading=14)
         ),
     ]
@@ -2540,15 +2685,7 @@ def _about_page(data, S, number=7):
 
     # Methodology
     els.append(Paragraph("Methodology", S["subheading"]))
-    els.append(Paragraph(
-        "This report was generated from live DNS queries, plus HTTPS fetches of the MTA-STS policy file, "
-        "the BIMI logo, and certificate records from crt.sh. "
-        "DMARC policy discovery implements "
-        "the DNS tree walk per RFC 9989 section 4.10. "
-        "SPF evaluation tracks lookup counts against the RFC 7208 10-lookup limit including "
-        "void lookup detection. DANE validation checks TLSA records per RFC 7672 with DNSSEC "
-        "dependency verification.", S["body_small"]
-    ))
+    els.append(Paragraph(_safe(_methodology(data)), S["body_small"]))
     els.append(Spacer(1, SP_MD))
 
     # Disclaimer
@@ -2565,7 +2702,7 @@ def _about_page(data, S, number=7):
     # Re-test link
     retest = Table([
         [Paragraph(
-            f"Re-test this domain at <b>https://dns-audit.com/?d={_safe(domain)}</b>",
+            f"Re-test this domain at <b>{_safe(_retest_url(data))}</b>",
             ParagraphStyle("RT", fontName=FONTS["sans"], fontSize=11, textColor=NAVY, alignment=TA_CENTER, leading=16)
         )],
     ], colWidths=[6.5*inch])
@@ -2727,212 +2864,36 @@ def generate_pdf(audit_result: dict, appendix: bool = True) -> bytes:
     return buf.getvalue()
 
 
+def _sample_result():
+    """A real audit of a small made-up zone, for the command-line preview.
+
+    The preview used to render a hand-written result that had drifted from
+    the engine ("MTA-STS Not configured", p=none as fix now). Running the
+    engine over the test suite's fake DNS means the preview shows only what
+    the product produces. Needs the dev dependencies (tests/conftest.py).
+    """
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests"))
+    from conftest import FakeZone, fake_dns
+    import audit_engine
+
+    d = "sample.test"
+    zone = FakeZone({
+        d: {"NS": [f"ns1.{d}", f"ns2.{d}"], "A": ["192.0.2.9"],
+            "MX": [(10, f"mx1.{d}"), (20, f"mx2.{d}")],
+            "TXT": ["v=spf1 mx ~all"]},
+        f"mx1.{d}": {"A": ["203.0.113.11"]},
+        f"mx2.{d}": {"A": ["203.0.113.12"]},
+        f"ns1.{d}": {"A": ["203.0.113.21"]},
+        f"ns2.{d}": {"A": ["203.0.113.22"]},
+        f"_dmarc.{d}": {"TXT": [f"v=DMARC1; p=none; rua=mailto:dmarc@{d}"]},
+    })
+    with fake_dns(zone):
+        return audit_engine.run_full_audit(d, scope="complete")
+
+
 if __name__ == "__main__":
-    sample = {
-        "domain": "example.com",
-        "executive_summary": {
-            "verdict": "Your domain has email authentication, but subdomain spoofing is still open.",
-            "spoofing_protection": {"label": "Partial", "color": "amber", "detail": "2/4 vectors protected"},
-            "dmarcbis_readiness": {"label": "In progress", "color": "amber"},
-            "protocol_coverage": {"configured": 5, "total": 9, "color": "amber"},
-            "biggest_risk": "Nothing is blocked yet, and every receiver is making its own call on mail that fails.",
-            "has_record_builder": True,
-        },
-        "security_roadmap": {
-            "items": [
-                {"priority": "critical", "protocol": "DMARC", "action": "Progress from p=none to enforcement",
-                 "impact": "Nothing is blocked yet, and every receiver is making its own call on mail that fails."},
-                {"priority": "high", "protocol": "DKIM", "action": "Rotate the weak DKIM key to 2048-bit",
-                 "impact": "This key is below current recommendations and should be rotated."},
-                {"priority": "medium", "protocol": "MTA-STS", "action": "Configure MTA-STS for TLS enforcement",
-                 "impact": "Without MTA-STS, a sending server that cannot reach your mail server over TLS falls back to plaintext and nothing tells you."},
-                {"priority": "low", "protocol": "BIMI", "action": "Consider adding BIMI for brand visibility",
-                 "impact": "BIMI displays your logo in supported email clients."},
-            ],
-            "tiers": {"critical": 1, "high": 1, "medium": 1, "low": 1},
-            "summary": "4 recommendations across 4 priority tiers.",
-        },
-        "checks": [
-            {"name": "DMARC", "status": "warn",
-             "verdict": "DMARC record found with p=none (monitoring only)",
-             "record": "v=DMARC1; p=none; rua=mailto:dmarc@example.com",
-             "details": [
-                 {"type": "good", "text": "DMARC record published"},
-                 {"type": "warning", "text": "Policy is p=none: no enforcement"},
-                 {"type": "good", "text": "Aggregate reporting configured"},
-             ],
-             "fix": "Upgrade to p=reject once monitoring confirms all legitimate sources pass.",
-             "attack_surface": {
-                 "overall": {"level": "high", "label": "High Risk", "color": "red",
-                             "summary": "Multiple attack vectors are exposed."},
-                 "vectors": [
-                     {"name": "Direct Domain Spoofing", "status": "exposed", "color": "red",
-                      "summary": "Policy p=none does not block spoofed email.",
-                      "detail": "p=none requests no action, so each receiver applies only its own filtering to mail that fails."},
-                     {"name": "Subdomain Spoofing", "status": "exposed", "color": "red",
-                      "summary": "No subdomain policy enforcement.",
-                      "detail": "Any subdomain can be spoofed."},
-                     {"name": "Non-Existent Subdomain Spoofing", "status": "exposed", "color": "red",
-                      "summary": "np= tag is absent.",
-                      "detail": "Non-existent subdomains fall back to root policy (p=none)."},
-                     {"name": "Reporting Intelligence", "status": "protected", "color": "green",
-                      "summary": "Aggregate reports configured.",
-                      "detail": "Reports will be sent to dmarc@example.com."},
-                 ],
-                 "attacker_path": "An attacker would directly spoof @example.com since p=none means no mail is rejected.",
-             },
-             "tag_breakdown": {
-                 "health": {
-                     "status": "monitoring",
-                     "label": "Monitoring Only",
-                     "color": "amber",
-                     "summary": "Record is functional but not enforcing any policy.",
-                     "reasons": ["p=none does not reject or quarantine spoofed mail",
-                                 "np= tag is missing (non-existent subdomain gap)"],
-                 },
-                 "tags": [
-                     {"tag": "v", "value": "DMARC1", "is_default": False, "is_absent": False,
-                      "label": "Version", "explanation": "DMARC version identifier",
-                      "dmarcbis": "current", "warnings": []},
-                     {"tag": "p", "value": "none", "is_default": False, "is_absent": False,
-                      "label": "Policy", "explanation": "Policy for the organizational domain",
-                      "dmarcbis": "current",
-                      "warnings": [{"level": "warning", "text": "p=none is monitoring only"}]},
-                     {"tag": "np", "value": None, "is_default": True, "is_absent": True,
-                      "label": "Non-existent subdomain policy", "explanation": "Policy for non-existent subdomains",
-                      "dmarcbis": "imported", "dmarcbis_note": "From RFC 9091",
-                      "warnings": [{"level": "warning", "text": "Missing np= tag"}]},
-                     {"tag": "rua", "value": "mailto:dmarc@example.com", "is_default": False,
-                      "is_absent": False, "label": "Aggregate report URI",
-                      "explanation": "Where aggregate reports are sent",
-                      "dmarcbis": "current", "warnings": []},
-                 ],
-                 "config_warnings": [
-                     {"level": "advisory", "title": "No enforcement",
-                      "text": "p=none does not protect against spoofing. Consider upgrading to p=quarantine or p=reject.",
-                      "tags": ["p"]},
-                 ],
-                 "migration": {
-                     "status": "migration",
-                     "steps": [
-                         {"step": 1, "action": "Review aggregate reports until the sender inventory is stable",
-                          "why": "Identify every legitimate sender and fix their SPF or DKIM alignment before enforcing. Move on when a full reporting cycle shows no new legitimate sources, not on a date.",
-                          "tags_changed": []},
-                         {"step": 2, "action": "Test quarantine with t=y",
-                          "why": "t=y drops the effective policy one level, so p=quarantine with t=y acts like p=none.",
-                          "record_after": "v=DMARC1; p=quarantine; t=y; rua=mailto:dmarc@example.com",
-                          "tags_changed": ["p", "t"]},
-                         {"step": 3, "action": "Enforce reject by removing t=y",
-                          "why": "Full protection. Mail failing authentication is blocked.",
-                          "record_after": "v=DMARC1; p=reject; rua=mailto:dmarc@example.com",
-                          "tags_changed": ["t"]},
-                         {"step": 4, "action": "Add RFC 9989 tags: np=reject, sp=reject, psd=n",
-                          "why": "Neither changes what receivers do here, since both already inherit p=reject. They make the record say what it means, so a later change to p= cannot loosen subdomains by accident.",
-                          "tags_changed": ["np", "sp", "psd"]},
-                     ],
-                     "total_steps": 4,
-                     "target_record": "v=DMARC1; p=reject; sp=reject; np=reject; psd=n; fo=1; rua=mailto:dmarc@example.com",
-                 },
-                 "record_builder": {
-                     "mode": "fix",
-                     "current_record": "v=DMARC1; p=none; rua=mailto:dmarc@example.com",
-                     "recommended_record": "v=DMARC1; p=reject; sp=reject; np=reject; fo=1; psd=n; rua=mailto:dmarc@example.com",
-                     "changes": [
-                         {"tag": "p", "action": "changed", "old": "none", "value": "reject",
-                          "reason": "Enforce reject to block spoofed mail."},
-                         {"tag": "sp", "action": "added", "value": "reject",
-                          "reason": "Closes subdomain policy gap."},
-                         {"tag": "np", "action": "added", "value": "reject",
-                          "reason": "Makes the non-existent subdomain policy explicit; the tag comes from RFC 9091."},
-                     ],
-                 },
-             },
-             "strict_validation": {
-                 "categories": [
-                     {"key": "record_structure", "label": "Record Structure",
-                      "checks": [
-                          {"category": "record_structure", "name": "v= tag", "status": "pass",
-                           "message": "v=DMARC1 is correctly placed as the first tag"},
-                          {"category": "record_structure", "name": "Record syntax", "status": "pass",
-                           "message": "Record syntax is valid"},
-                      ]},
-                     {"key": "tag_values", "label": "Tag Values",
-                      "checks": [
-                          {"category": "tag_values", "name": "p= value", "status": "warn",
-                           "message": "p=none provides monitoring only, no enforcement"},
-                          {"category": "tag_values", "name": "np= tag", "status": "fail",
-                           "message": "np= tag is missing (optional in RFC 9989, closes the non-existent subdomain gap)"},
-                      ]},
-                 ],
-                 "pass_count": 2, "fail_count": 1, "warn_count": 1, "total_count": 4,
-                 "summary": "2 pass, 1 warning, 1 failure", "has_structural_errors": False,
-             },
-            },
-            {"name": "SPF", "status": "pass",
-             "verdict": "Valid SPF record with hardfail (-all)",
-             "record": "v=spf1 include:_spf.google.com -all",
-             "details": [
-                 {"type": "good", "text": "SPF record is valid"},
-                 {"type": "good", "text": "Uses -all (hardfail)"},
-                 {"type": "info", "text": "3 of 10 DNS lookups used"},
-             ],
-             "fix": None,
-             "spf_deep": {
-                 "mechanisms": [
-                     {"raw": "include:_spf.google.com", "type": "include", "value": "_spf.google.com",
-                      "cost": 1, "provider": "Google Workspace"},
-                 ],
-                 "all_mechanism": "-all",
-                 "all_explanation": "Servers not listed are not authorized.",
-                 "all_severity": "info",
-                 "lookup_count": 3,
-                 "misconfigs": [],
-                 "optimizations": [],
-             },
-            },
-            {"name": "DKIM", "status": "pass",
-             "verdict": "Valid 2048-bit key found (selector: google)",
-             "record": "v=DKIM1; k=rsa; p=MIIBIjANBgkqhki...",
-             "details": [
-                 {"type": "good", "text": "2048-bit RSA key"},
-                 {"type": "good", "text": "Selector: google"},
-             ],
-             "fix": None,
-             "dkim_deep": {
-                 "keys": [
-                     {"selector": "google", "vendor": "Google Workspace", "key_type": "RSA",
-                      "bits": 2048, "rating": "green", "rating_label": "Strong",
-                      "rotation_status": "Current", "revoked": False},
-                 ],
-                 "rotation_guidance": "Keys meet standards. Best practice: rotate annually.",
-                 "has_weak": False, "has_revoked": False, "all_strong": True,
-                 "summary": "All DKIM keys meet current strength requirements.",
-                 "recommendations": [],
-             },
-            },
-            {"name": "MTA-STS", "status": "fail", "pill_label": "Not configured",
-             "verdict": "No MTA-STS policy found",
-             "record": None,
-             "details": [
-                 {"type": "error", "text": "No _mta-sts TXT record found"},
-                 {"type": "error", "text": "No policy file at /.well-known/mta-sts.txt"},
-             ],
-             "fix": "Add MTA-STS to enforce TLS. Create _mta-sts.example.com TXT record."},
-            {"name": "DNSSEC", "status": "warn",
-             "verdict": "DNSSEC not enabled",
-             "record": None,
-             "details": [
-                 {"type": "warning", "text": "No DNSKEY records found"},
-                 {"type": "info", "text": "DNSSEC prevents DNS spoofing and cache poisoning"},
-             ],
-             "fix": "Enable DNSSEC through your domain registrar or DNS hosting provider."},
-        ],
-        "vendors": [
-            {"name": "Google Workspace", "confidence": 95, "detected_via": "outbound + inbound"},
-            {"name": "SendGrid", "confidence": 60, "detected_via": "outbound"},
-        ],
-    }
-    pdf = generate_pdf(sample)
+    pdf = generate_pdf(_sample_result())
     out_path = tempfile.NamedTemporaryFile(
         suffix=".pdf", prefix="dns-audit-sample-", delete=False
     ).name

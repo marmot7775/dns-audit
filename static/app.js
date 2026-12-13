@@ -2780,7 +2780,8 @@ function renderAttackSurface(as) {
     // Attacker perspective
     let attackerHtml = '';
     if (as.attacker_path) {
-        attackerHtml = `<div class="as-attacker">${escapeHtml(as.attacker_path)}</div>`;
+        // The box follows the block: amber unless the block itself is red.
+        attackerHtml = `<div class="as-attacker as-attacker-${safeClass(as.overall.color)}">${escapeHtml(as.attacker_path)}</div>`;
     }
 
     return `
@@ -3832,7 +3833,10 @@ function _headlineHtml(es, roadmap) {
     // could not rank anything when a lookup failed: no subline for either.
     const unread = es.biggest_risk_severity === 'unknown'
         || (es.biggest_risk || '').startsWith('This audit could not read');
-    const sub = (unread || /Nothing to fix\.?$/.test(headline)) ? '' : headlineSubline(roadmap);
+    // The server says so since #396; an older cached result has no field.
+    const hide = typeof es.hide_counts === 'boolean'
+        ? es.hide_counts : (unread || /Nothing to fix\.?$/.test(headline));
+    const sub = hide ? '' : headlineSubline(roadmap);
     return `<div class="es-head es-head-${state}">
         ${icon}
         <div class="es-head-text">
