@@ -47,6 +47,7 @@ dns_hosts.py               DNS host from nameservers, steps to add a record
 dns_snapshots.py           DNS record history for change detection
 dmarc_tree_walk.py         RFC 9989 tree walk
 spf_recursive.py           SPF lookup counter
+spf_syntax.py              SPF term grammar (RFC 7208), one term at a time
 spf_execution_engine.py    SPF trace, DMARC evaluation summary
 spf_intelligence.py        DKIM selector discovery on Sendermap's catalog
 checks_extra.py            MTA-STS, TLS-RPT, BIMI
