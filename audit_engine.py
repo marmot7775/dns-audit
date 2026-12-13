@@ -6792,6 +6792,9 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         "report_chain": report_auth,
         "spf_tree": spf_tree_viz,
         "scope": scope or "complete",
+        # The selector this run was given, so the PDF's re-test link can
+        # carry it. None when the audit probed the common names.
+        "dkim_selector": (dkim_selector or "").strip() or None,
         # When the lookups ran. A cached result is served later, so the web
         # page and the PDF print this rather than their own clock.
         "audited_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

@@ -5380,6 +5380,13 @@ h3.services-sub,
     font-style: italic;
 }
 
+/* The block is amber for a published record (p=none); only a failing card
+   makes it red, and the box inside it follows. */
+.as-attacker-amber {
+    background: var(--warn-bg);
+    border-left-color: var(--warn);
+}
+
 .as-vectors {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));

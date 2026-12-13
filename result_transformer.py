@@ -517,7 +517,7 @@ def build_sender_requirements(checks: List[Dict]) -> Optional[Dict]:
     if not all(n in cm for n in ("SPF", "DKIM", "DMARC")):
         return None
 
-    def _graded(card, missing_word):
+    def _graded(card, missing_word, absent_word=None):
         st = card.get("status")
         if st == "unavailable" and card.get("unavailable_kind") != "not_enumerable":
             return "unknown", "The lookup did not complete. Run the audit again."
@@ -525,9 +525,16 @@ def build_sender_requirements(checks: List[Dict]) -> Optional[Dict]:
             return "not_met", missing_word
         if card.get("configured") and st in ("pass", "warn"):
             return "met", None
+        # The lookup completed and found no record. A domain with no MX and
+        # no SPF grades amber ("No SPF record (no mail)"), not red, and its
+        # row read "Not confirmed", the wording for a lookup that did not
+        # complete. The audit did confirm it: the record is absent.
+        if absent_word and st != "unavailable" and not (card.get("record") or "").strip():
+            return "not_met", absent_word
         return "unknown", None
 
-    spf_st, spf_note = _graded(cm["SPF"], "Missing or broken. See the SPF card.")
+    spf_st, spf_note = _graded(cm["SPF"], "Missing or broken. See the SPF card.",
+                               "No record found. See the SPF card.")
     dkim = cm["DKIM"]
     # A DKIM lookup that did not complete goes to _graded, which says so; only
     # a key not found under the common names gets the enter-your-selector note.
@@ -728,6 +735,30 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
             f"was not assessed. The {unread_names} {unread_verb} not complete, and this "
             "report cannot say whether those records exist."
         )
+        # Only some of the three lookups failed. "Email authentication was
+        # not assessed" then contradicts the cards that were read (a DMARC
+        # card passing at p=reject beside it), so the sentence names the
+        # unread record and says what the others showed.
+        _read = [n for n in ("DMARC", "SPF", "DKIM")
+                 if n in check_map and n not in unread]
+        if unread and _read:
+            _in_place = [n for n in _read
+                         if check_map[n].get("status") in ("pass", "warn")
+                         and check_map[n].get("configured")]
+            _broken = [n for n in _read if check_map[n].get("status") == "fail"]
+            _failed_sentence = (
+                f"The {unread_names} {unread_verb} not complete, so this report cannot "
+                f"say whether {'those records exist' if len(unread) > 1 else 'that record exists'}."
+            )
+            if _in_place:
+                _failed_sentence += (f" {_join_names(_in_place)} "
+                                     f"{'were read and are' if len(_in_place) > 1 else 'was read and is'}"
+                                     " in place.")
+            if _broken:
+                _failed_sentence += (f" {_join_names(_broken)} "
+                                     f"{'were read and need' if len(_broken) > 1 else 'was read and needs'}"
+                                     " fixing.")
+            _failed_sentence += " Run the audit again to read the rest."
         if len(_scoped) == 3:
             _scoped_sentence = (
                 "This run did not check email authentication. DMARC, SPF, and DKIM "
@@ -1007,6 +1038,11 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
                    else "DMARC lookup did not complete" if dmarc_unavailable
                    else _spoof_detail_override or _spoofing_detail(vectors)),
     }
+    # The tile reads the DMARC policy. An SPF record that authorizes every
+    # server bypasses that policy (the branch above), and an SPF lookup that
+    # did not complete leaves that unread, so a green tile says what it rests on.
+    if (spf_unavailable and not dmarc_unassessed and spoof_color == "green"):
+        spoofing_protection["detail"] = "By the DMARC policy. SPF was not read"
 
     # Metric 2: RFC 9989 Readiness
     readiness_map = {
@@ -1307,6 +1343,14 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
     return {
         "verdict": verdict,
         "headline": headline,
+        # The counts line under the headline is left out when the headline
+        # already ends "Nothing to fix." or the audit could not rank anything
+        # because a lookup failed. Computed once: the page had the rule and
+        # the PDF did not, so the PDF printed "Nothing to fix. 1 OPTIONAL".
+        "hide_counts": bool(
+            biggest_risk_severity == "unknown"
+            or (biggest_risk or "").startswith("This audit could not read")
+            or re.search(r"Nothing to fix\.?$", headline or "")),
         "headline_state": headline_state,
         "headline_icon": headline_icon,
         "spoofing_protection": spoofing_protection,
@@ -4748,8 +4792,10 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
     elif has_unauthorized:
         v4 = {
             "name": "Reporting Intelligence",
-            "status": "exposed",
-            "color": "red",
+            # Amber, like the card (2026-10-25) and like a record with no
+            # rua at all: a misdirected report address is not worse than none.
+            "status": "partial",
+            "color": "amber",
             "summary": "Reports to an unauthorized destination are dropped.",
             "detail": "At least one rua destination has not published the _report._dmarc record that authorizes your domain. Receivers do not send reports to it, so those reports never arrive.",
         }
@@ -4791,6 +4837,11 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
     elif len(exposed) == 1:
         overall = {"level": "high", "label": "High Risk", "color": "red",
                    "summary": _exposed_summary}
+    elif partial and has_unauthorized and all(
+            v["name"] == "Reporting Intelligence" for v in partial):
+        # Every spoofing route is closed; the one amber item is report delivery.
+        overall = {"level": "moderate", "label": "Moderate Risk", "color": "amber",
+                   "summary": _route_sentence["Reporting Intelligence"]}
     elif partial:
         overall = {"level": "moderate", "label": "Moderate Risk", "color": "amber",
                    "summary": "Some routes are only partly covered."}
@@ -4798,8 +4849,14 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
         overall = {"level": "low", "label": "Low Risk", "color": "green",
                    "summary": "This domain has strong email spoofing defenses."}
 
-    # Attacker perspective
-    weakest = exposed[0] if exposed else (partial[0] if partial else None)
+    # Attacker perspective. Only a spoofing vector is a path to spoofing: a
+    # report that is not delivered (or no rua at all, which used to print the
+    # unauthorized-destination sentence here) opens no route for forged mail,
+    # and the Reporting Intelligence vector already says what is wrong.
+    _spoof_exposed = [v for v in exposed if v["name"] != "Reporting Intelligence"]
+    _spoof_partial = [v for v in partial if v["name"] != "Reporting Intelligence"]
+    weakest = (_spoof_exposed[0] if _spoof_exposed
+               else (_spoof_partial[0] if _spoof_partial else None))
     attacker_path = ""
     if weakest:
         if weakest["name"] == "Direct Domain Spoofing":
@@ -4813,11 +4870,6 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
             attacker_path = f"The easiest path to spoofing this domain is through a subdomain such as mail.{domain}, because the subdomain policy is weaker than the root."
         elif weakest["name"] == "Non-Existent Subdomain Spoofing":
             attacker_path = f"The easiest path to spoofing this domain is an invented subdomain such as secure-login.{domain}, because there is no np policy."
-        elif weakest["name"] == "Reporting Intelligence":
-            if raw.get("report_auth_indeterminate"):
-                attacker_path = "This audit did not finish verifying the rua destinations, so it cannot say whether aggregate reports reach them."
-            else:
-                attacker_path = "At least one rua destination has not authorized your domain, so receivers do not send reports there and those reports never arrive."
 
     return {
         "overall": overall,

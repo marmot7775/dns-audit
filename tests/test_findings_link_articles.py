@@ -213,8 +213,12 @@ def test_the_pdf_prints_link_text_not_markup(audit):
                          dmarc=f"v=DMARC1; p=reject; pct=50; {RUA}"), D)
     reader = PdfReader(io.BytesIO(pdf_report.generate_pdf(result)))
     text = re.sub(r"\s+", " ", " ".join(p.extract_text() or "" for p in reader.pages))
-    assert "What to check before you publish p=reject covers this" in text
-    assert "What RFC 9989 changes for your DMARC record explains" in text
+    # The link text, then the article's address (#400): print has no link.
+    flat = text.replace(" ", "")
+    assert re.search(r"What to check before you publish p=reject \(https://dns-", text)
+    assert "(https://dns-audit.com/articles/p-reject)coversthis" in flat
+    assert re.search(r"What RFC 9989 changes for your DMARC record \(https://dns-", text)
+    assert "(https://dns-audit.com/articles/dmarcbis)explains" in flat
     assert "href=" not in text and "&lt;a" not in text and "<a " not in text
 
 
