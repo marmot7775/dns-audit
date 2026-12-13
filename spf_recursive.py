@@ -15,6 +15,7 @@ Usage:
     print(result["chain"])          # full lookup tree
 """
 
+import spf_syntax
 import dns.resolver
 import dns.exception
 import re
@@ -194,18 +195,24 @@ def _lookup_spf(domain: str) -> Dict[str, Any]:
     # 4.5: if more than one is published, check_host() returns permerror, so
     # stopping at the first one hides a record that fails at every receiver.
     records = []
+    jammed = None
     for rdata in answers:
         txt = b"".join(rdata.strings).decode("utf-8", errors="replace")
         if is_spf_record(txt):
-            repaired, _ = repair_spf_missing_spaces(txt.strip())
+            repaired, was_jammed = repair_spf_missing_spaces(txt.strip())
             records.append(repaired)
+            if was_jammed:
+                jammed = txt.strip()
 
     if len(records) > 1:
         return {"record": None, "status": SPF_MULTIPLE,
                 "error": (f"{domain} publishes {len(records)} SPF records "
                           f"(RFC 7208 section 4.5 requires exactly one)")}
     if records:
-        return {"record": records[0], "status": SPF_FOUND, "error": None}
+        # The walk reads the repaired text; jammed keeps what is published,
+        # which a receiver rejects as a syntax error.
+        return {"record": records[0], "status": SPF_FOUND, "error": None,
+                "jammed": jammed}
 
     return {"record": None, "status": SPF_NO_RECORD, "error": None}
 
@@ -290,7 +297,8 @@ def _mx_answer(target: str):
 
 def _mechanism_lookup_status(mtype: str, target: str,
                              spend: Optional[Callable[[], bool]] = None,
-                             void_hosts: Optional[List[str]] = None) -> str:
+                             void_hosts: Optional[List[str]] = None,
+                             failed_names: Optional[List[str]] = None) -> str:
     """Resolve an a:/mx:/exists: target. Returns "ok", "void", "error",
     MX_OVER_LIMIT, or QUERY_BUDGET_SPENT when the budget ran out first.
 
@@ -300,29 +308,75 @@ def _mechanism_lookup_status(mtype: str, target: str,
     (section 4.6.4), appended to void_hosts. spend is the walk's query
     budget, charged per query; once it runs out the remaining hosts are not
     resolved and the result is QUERY_BUDGET_SPENT.
+
+    A query that did not complete (SERVFAIL, timeout) is "error", for the
+    target or for any MX host's address: RFC 7208 sections 5.3 and 5.4 make
+    that a temperror, never a pass. The names that failed go to failed_names.
     """
+    def _failed(name: str) -> None:
+        if failed_names is not None and name not in failed_names:
+            failed_names.append(name)
+
     if not target or "%" in target:
         # A macro-expanded target depends on the connecting client, so it
         # cannot be evaluated from the record alone.
         return "ok"
     if mtype == "mx":
         status, hosts = _mx_answer(target)
+        if status == "error":
+            _failed(target)
         if status == "ok" and void_hosts is not None:
+            errored = False
             for host in hosts:
                 host_status = _address_status(host, spend)
                 if host_status == QUERY_BUDGET_SPENT:
                     return QUERY_BUDGET_SPENT
                 if host_status == "void":
                     void_hosts.append(host)
+                elif host_status == "error":
+                    # Was dropped: the card passed with an exact count (#345).
+                    errored = True
+                    _failed(host)
+            if errored:
+                return "error"
         return status
     if mtype == "exists":
         # RFC 7208 section 5.7: exists: always issues an A query.
-        return _query_answer_status(target, "A")
-    return _address_status(target, spend, a_paid=True)
+        status = _query_answer_status(target, "A")
+    else:
+        status = _address_status(target, spend, a_paid=True)
+    if status == "error":
+        _failed(target)
+    return status
 
 
 # Mechanisms that consume a DNS lookup per RFC 7208
 LOOKUP_MECHANISMS = {"include", "a", "mx", "ptr", "exists", "redirect"}
+
+
+def effective_all(tree: Dict[str, Any]):
+    """The all mechanism that ends evaluation, following redirect= (RFC 7208
+    section 6.1: the target's result is the result). Returns (all, domain):
+    all is "-all", "~all", "?all" or "+all", "" when evaluation runs off the
+    end of a record with neither all nor redirect, and None when the redirect
+    target could not be read (reported elsewhere)."""
+    node = tree
+    for _ in range(12):
+        mechanisms = node.get("mechanisms") or []
+        for mech in mechanisms:
+            if mechanism_is_all(mech):
+                raw = (mech.get("raw") or "all").lower()
+                return (raw if raw[0] in "+-~?" else "+" + raw), node.get("domain")
+        target = next((m.get("value") for m in mechanisms if m.get("type") == "redirect"), None)
+        if target is None:
+            return ("" if node.get("record") else None), node.get("domain")
+        child = next((c for c in node.get("children", [])
+                      if (c.get("domain") or "").lower().rstrip(".") == target.lower().rstrip(".")),
+                     None)
+        if child is None or not child.get("record"):
+            return None, target
+        node = child
+    return None, node.get("domain")
 
 
 def record_has_all(mechanisms: List[Dict[str, str]]) -> bool:
@@ -557,6 +611,10 @@ def _count_recursive(domain: str, visited: Set[str], depth: int = 0,
         "truncated": False,
         "mx_over_limit": [],
         "authorizing": authorizing,
+        # a:, mx: and exists: terms whose query did not complete.
+        "failed_lookups": [],
+        # (term, problem) for each term a receiver cannot parse.
+        "syntax_errors": [],
     }
 
     domain_lower = domain.lower().rstrip(".")
@@ -593,6 +651,15 @@ def _count_recursive(domain: str, visited: Set[str], depth: int = 0,
         return node
 
     node["record"] = spf_record
+    # The audited record's own terms are checked by the engine, in its own
+    # words. A record reached through include or redirect was never checked
+    # at all (#340), and RFC 7208 sections 5.2 and 6.1 make its permerror the
+    # including record's result.
+    if depth > 0:
+        node["syntax_errors"] = spf_syntax.record_errors(spf_record)
+        if lookup.get("jammed"):
+            node["syntax_errors"].insert(
+                0, (lookup["jammed"], "two terms are joined with no space between them"))
     mechanisms = _parse_spf_mechanisms(spf_record)
     node["mechanisms"] = mechanisms
 
@@ -627,8 +694,10 @@ def _count_recursive(domain: str, visited: Set[str], depth: int = 0,
                 node["truncated"] = True
             elif mtype != "ptr":
                 void_hosts: List[str] = []
+                failed_names: List[str] = []
                 mech_status = _mechanism_lookup_status(
-                    mtype, _mechanism_target(mech, domain), _spend, void_hosts
+                    mtype, _mechanism_target(mech, domain), _spend, void_hosts,
+                    failed_names
                 )
                 if void_hosts:
                     local_voids += len(void_hosts)
@@ -638,6 +707,10 @@ def _count_recursive(domain: str, visited: Set[str], depth: int = 0,
                     mech["void"] = True
                 elif mech_status == "error":
                     node["indeterminate"] = True
+                    node["failed_lookups"].append({
+                        "term": mech.get("raw") or mtype,
+                        "names": failed_names or [_mechanism_target(mech, domain)],
+                    })
                 elif mech_status == MX_OVER_LIMIT:
                     node["mx_over_limit"].append(mech.get("raw") or "mx")
                 elif mech_status == QUERY_BUDGET_SPENT:
@@ -704,6 +777,8 @@ def _flatten_chain(node: Dict, chain: Optional[List[Dict]] = None, indent: int =
         "mx_over_limit": list(node.get("mx_over_limit") or []),
         # False below a negatively qualified include (RFC 7208 section 5.2).
         "authorizing": bool(node.get("authorizing", True)),
+        "failed_lookups": list(node.get("failed_lookups") or []),
+        "syntax_errors": [list(e) for e in node.get("syntax_errors") or []],
     }
 
     lookup_details = []
@@ -925,7 +1000,52 @@ def count_spf_lookups(domain: str) -> Dict[str, Any]:
         result["summary"] += (
             " Some lookups did not complete, so this count may be incomplete."
         )
-    for target in indeterminate_domains:
+    # A term whose own query failed is named by that term and the name that
+    # did not answer. It used to be reported as the record owner's lookup
+    # failing, with advice about an include that was not there (#345).
+    for entry in chain:
+        for failed in entry.get("failed_lookups", []):
+            names = " and ".join(failed["names"])
+            result["issues"].append({
+                "severity": "warning",
+                "issue": f"SPF lookup for {names} did not complete",
+                "plain_english": (
+                    f"The term {failed['term']} in {entry['domain']}'s SPF record "
+                    f"needs the address of {names}, and that DNS query failed to "
+                    f"answer (SERVFAIL, timeout, or no reachable nameserver). "
+                    f"This audit cannot say whether the term works, and the "
+                    f"lookup count above is a floor."
+                ),
+                "impact": "Whether this term authorizes any server is unknown.",
+                "fix": (
+                    f"Re-run the audit. If {names} keeps failing to answer, raise "
+                    f"it with whoever runs its DNS. Do not remove {failed['term']} "
+                    f"on the strength of a transient DNS failure."
+                ),
+            })
+
+    # (domain, term, problem) for records below the audited one.
+    for entry in chain[1:]:
+        for term, problem in entry.get("syntax_errors", []):
+            result["issues"].append({
+                "severity": "error",
+                "issue": f"Broken include: {entry['domain']}'s SPF record has a syntax error",
+                "plain_english": (
+                    f"Your SPF chain reaches {entry['domain']}, whose record has a "
+                    f"term receivers cannot parse: '{term}' ({problem}). RFC 7208 "
+                    f"section 4.6 makes any syntax error a PermError, and sections "
+                    f"5.2 and 6.1 pass that result up to your record. SPF fails "
+                    f"entirely."
+                ),
+                "impact": "SPF returns PermError. Authentication fails for every message.",
+                "fix": (
+                    f"Correct '{term}' in the SPF record at {entry['domain']}, or "
+                    f"stop pointing at {entry['domain']}."
+                ),
+            })
+
+    for target in [e["domain"] for e in chain
+                   if e.get("lookup_status") == SPF_INDETERMINATE]:
         result["issues"].append({
             "severity": "warning",
             "issue": f"SPF lookup for {target} did not complete",
