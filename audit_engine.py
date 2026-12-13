@@ -131,7 +131,8 @@ def _is_private_ip(ip_str: str) -> bool:
 
 from checks_extra import check_mta_sts, check_tls_rpt, check_bimi
 from mx_check import check_mx
-from spf_recursive import (SPF_LOOKUP_LIMIT, is_broad_range, count_spf_lookups, open_authorizations,
+import spf_syntax
+from spf_recursive import (SPF_LOOKUP_LIMIT, is_broad_range, count_spf_lookups, effective_all, open_authorizations,
                            repair_spf_missing_spaces, terms_after_all)
 from sendermap.model import Claim, Kind, Need, Role, SenderMap, Service, State, Tier
 from sendermap.setup import WORDS as SETUP_WORDS
@@ -2542,18 +2543,22 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
     result["ttl"] = _lookup_ttl(domain, "TXT")
 
     if spf_was_malformed:
-        # Lenient parser recovered the mechanisms, so this is a warning, not a
-        # fatal error.  Reserve "error" severity for cases where SPF genuinely
-        # cannot be evaluated (no record, >10 lookups, multiple records, etc.).
+        # RFC 7208 section 4.6: a syntax error anywhere is a PermError, and
+        # a receiver does not repair the record. This was a warning on a
+        # green card that showed the repaired text as the record (#339). The
+        # card shows what is published; the repaired text is the fix, and
+        # the rest of this function reads it so the walk and the counts
+        # describe the record the operator meant.
+        result["record"] = raw_record
+        result["repaired_record"] = record
         _add_issue(
-            "warning",
-            "SPF record has syntax issues: mechanisms are not space-delimited",
-            "The SPF record has mechanisms jammed together without spaces, "
-            "likely caused by multi-string TXT record configuration in DNS. "
-            "While the tool extracted the mechanisms, this violates RFC 7208 "
-            "and can cause unpredictable SPF evaluation at some receivers.",
-            "Ensure each mechanism in the SPF record is separated by a space. "
-            "Check your DNS provider's TXT record configuration for improper string splitting.",
+            "error",
+            "SPF record is broken: two terms are joined with no space between them",
+            "Terms in the SPF record run together without a space, usually "
+            "because a long TXT record was split in the wrong place. That is a "
+            "syntax error under RFC 7208 section 4.6, so receivers return "
+            "PermError and SPF fails for all of this domain's mail.",
+            f"Publish the record with a space between every term: {record}",
         )
 
     # ── Step 3: Parse mechanisms and run syntax checks ──────────
@@ -2572,6 +2577,8 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
         # Skip the version tag
         if part.lower() == "v=spf1":
             continue
+
+        _syntax_before = len(result["syntax_errors"])
 
         # Strip qualifier prefix (+, -, ~, ?)
         qualifier = ""
@@ -2768,6 +2775,21 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
                     f"Check for typos against the SPF specification (RFC 7208).",
                 )
 
+        # The grammar itself (RFC 7208 sections 5, 6 and 7.1). The checks
+        # above name the common slips in their own words; this catches what
+        # they let through (a/33, all:foo, a dotted netmask, a bad macro),
+        # each a PermError at a receiver.
+        if len(result["syntax_errors"]) == _syntax_before:
+            _problem = spf_syntax.term_error(part)
+            if _problem:
+                _add_syntax(
+                    f"Syntax error in '{part}': {_problem}",
+                    f"'{part}' is not valid SPF: {_problem}. RFC 7208 section 4.6 "
+                    "makes any syntax error a PermError, so receivers fail SPF "
+                    "for the whole record.",
+                    f"Correct or remove '{part}'.",
+                )
+
     # ── Step 4: Cross-mechanism checks ──────────────────────────
 
     # redirect= is ignored when 'all' is present (common misconfiguration)
@@ -2792,6 +2814,11 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
     result["ip6_count"] = ip6_count
     result["all_mechanism"] = all_mech
     result["has_redirect"] = has_redirect
+    # Where evaluation ends when this record has no all of its own.
+    _redirect_all, _redirect_at = (None, None)
+    if has_redirect and not all_mech:
+        _redirect_all, _redirect_at = effective_all(spf_recursive_result.get("tree") or {})
+    result["redirect_all"] = _redirect_all
     result["spf_chain"] = spf_recursive_result.get("chain", [])
     result["spf_recursive"] = spf_recursive_result
     # True when some lookup in the chain never answered (SERVFAIL, timeout).
@@ -2870,6 +2897,29 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
             "Change ?all to ~all or -all.",
             business_risk_key="SPF_NEUTRAL_ALL",
         )
+    elif not all_mech and has_redirect and _redirect_all in ("?all", ""):
+        # RFC 7208 section 6.1: the redirect target's result is this
+        # record's result, so its ending is this record's ending. The same
+        # text published here warns; through a redirect it passed (#340).
+        if _redirect_all == "?all":
+            _add_issue(
+                "warning",
+                f"SPF ends in ?all (neutral) at {_redirect_at}",
+                f"This record hands evaluation to {_redirect_at} with redirect=, and "
+                "that record ends in ?all. Unlisted servers get a neutral result, "
+                "which is not a pass, so it gives DMARC nothing.",
+                f"Change ?all to ~all or -all in the record at {_redirect_at}.",
+                business_risk_key="SPF_NEUTRAL_ALL",
+            )
+        else:
+            _add_issue(
+                "warning",
+                f"No 'all' mechanism at {_redirect_at}",
+                f"This record hands evaluation to {_redirect_at} with redirect=, and "
+                "that record has no 'all' mechanism. Without it, the default is "
+                "neutral, the same as ?all, which gives DMARC nothing.",
+                f"Add ~all or -all to the end of the SPF record at {_redirect_at}.",
+            )
     elif not all_mech and not has_redirect:
         _add_issue(
             "warning",

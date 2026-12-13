@@ -6672,7 +6672,11 @@ def transform_spf(raw: Dict, has_mx: bool = True) -> Dict:
             # At least one lookup in the chain never answered, so the lookup
             # count is a floor rather than a total. Do not certify the record.
             status = "warn"
-        elif ((all_mech in ("-all", "~all") or (not all_mech and raw.get("has_redirect")))
+        elif ((all_mech in ("-all", "~all")
+               or (not all_mech and raw.get("has_redirect")
+                   # The target's ending is this record's (RFC 7208 section
+                   # 6.1). None: the target could not be read, as before.
+                   and raw.get("redirect_all") in ("-all", "~all", None)))
               and lookups <= 10 and not has_engine_errors):
             # ~all and -all both pass: DMARC is the policy layer, so the
             # choice between softfail and hardfail is the operator's.
@@ -6711,7 +6715,11 @@ def transform_spf(raw: Dict, has_mx: bool = True) -> Dict:
             "marketing platforms) and staying within the 10 DNS lookup limit."
         )
     else:
-        fix = _first_fix(raw.get("issues", []))
+        # What breaks the record first: a warning listed earlier (ptr is
+        # discouraged) used to supply the fix on a card failing for a
+        # syntax error.
+        fix = (_first_fix([i for i in raw.get("issues", []) if i.get("severity") == "error"])
+               or _first_fix(raw.get("issues", [])))
         if not fix and record:
             all_mech = raw.get("all_mechanism") or ""
             lookups = raw.get("lookup_count", 0)
