@@ -1011,7 +1011,14 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
         spoof_color = "amber"
 
     _spoof_detail_override = None
-    if not dmarc_unassessed and _spf_open:
+    if dmarc_status == "fail" and attack_surface and spoof_color != "red":
+        # The card fails for a record receivers may discard (a duplicated
+        # tag, a character they cannot parse). The vectors are read from the
+        # policy text, so the tile said "Full" under a headline that said
+        # receivers ignore the record (#350, #362).
+        spoof_label, spoof_color = "None", "red"
+        _spoof_detail_override = "The DMARC record has an error, so its policy may not apply"
+    elif not dmarc_unassessed and _spf_open:
         # The policy is never applied to forged mail that passes SPF.
         spoof_label, spoof_color = "Bypassed", "red"
         _spoof_detail_override = "SPF authorizes every server, so forged mail passes DMARC"
@@ -1918,6 +1925,30 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
         if _deploy_host.startswith("_dmarc."):
             domain = _deploy_host[len("_dmarc."):]
 
+    # A DMARC record that is published and broken (not missing, not two
+    # records, which have rows of their own). Rows about the policy inside
+    # it "covered" the protocol, so the card's own fix never reached the plan
+    # and the np row offered a record that kept the fault (#362).
+    _dmarc_broken_row = None
+    if (dmarc.get("status") == "fail" and dmarc.get("record")
+            and dmarc.get("pill_label") != "Missing" and not dmarc.get("multiple_records")):
+        _repaired = plan_records.dmarc_repair(dmarc["record"])
+        _dmarc_broken_row = {
+            "priority": "critical", "protocol": "DMARC", "_kind": "dmarc_broken",
+            "action": (_roadmap_fix_text(dmarc) or "Fix the error in your DMARC record"),
+            "plain_head": "Your DMARC record has an error, so receivers may ignore it.",
+            "who": WHO_DNS_HOST,
+            "impact": ("A record receivers cannot read is treated as no record, so "
+                       "forged mail is not blocked and no reports are sent."),
+        }
+        if _repaired and domain:
+            _dmarc_broken_row["host"] = f"_dmarc.{domain}"
+            _dmarc_broken_row["record"] = _repaired
+            _dmarc_broken_row["host_note"] = (
+                "The record as published, with the fault taken out. Check it reads "
+                "as you intend before you publish.")
+        items.append(_dmarc_broken_row)
+
     # ── Critical ────────────────────────────────────────────
     if dmarc.get("status") == "fail" and dmarc.get("pill_label") == "Missing":
         _missing_row = {"priority": "critical", "protocol": "DMARC",
@@ -2431,6 +2462,23 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
                               "_dmarc_edit": {"remove": ["t"]}})
             # The weaker sp and np reasons get their rows below, from the
             # record, with the policy values in them.
+    # p=quarantine with t=y: receivers on RFC 9989 take no action at all, and
+    # no health reason names it, so the only rows were "move to p=reject" and
+    # np, both keeping t=y (#358).
+    if (_assessed(dmarc) and dmarc.get("record") and dmarc.get("status") != "fail"
+            and not any(i.get("_dmarc_edit", {}).get("remove") == ["t"] for i in items)):
+        _t_tags = _parse_record_tags(dmarc["record"])
+        if (_t_tags.get("t", "").lower() == "y"
+                and _t_tags.get("p", "").lower() == "quarantine"):
+            items.append({"priority": "medium", "protocol": "DMARC",
+                          "action": "Remove t=y so p=quarantine applies",
+                          "impact": ("With t=y, RFC 9989 receivers take no action on mail "
+                                     "that fails DMARC."),
+                          "plain_head": ("Test mode is on, so receivers apply a weaker "
+                                         "policy than the one you set."),
+                          "who": WHO_DNS_HOST,
+                          "record": _edit_dmarc_record(dmarc["record"], remove=["t"]),
+                          "_dmarc_edit": {"remove": ["t"]}})
 
     # ── Low ─────────────────────────────────────────────────
     bimi = check_map.get("BIMI", {})
@@ -2603,6 +2651,11 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
         if _note:
             i["host_note"] = f"{i['host_note']} {_note}" if i.get("host_note") else _note
 
+    if _dmarc_broken_row is not None:
+        # Rows about the policy inside a record receivers may discard would
+        # each republish the fault, or polish a policy that does not apply.
+        items[:] = [i for i in items
+                    if i.get("protocol") != "DMARC" or i is _dmarc_broken_row]
     _attach_plan_records(items, check_map, domain, now, staged)
 
     _rank: Dict[Any, int] = {"critical": 0, "high": 1, "medium": 2, "low": 3}
@@ -2900,7 +2953,10 @@ def _parse_record_tags(record: str) -> Dict[str, str]:
         part = part.strip()
         if "=" in part:
             k, _, v = part.partition("=")
-            tags[k.strip().lower()] = v.strip()
+            # First occurrence wins on a duplicated tag, as in the engine.
+            # Last-wins here made the plan and the attack surface read
+            # p=none from "p=reject; p=none" while the card read reject (#362).
+            tags.setdefault(k.strip().lower(), v.strip())
     return tags
 
 
@@ -3311,7 +3367,7 @@ def _build_dmarcbis_card_data(readiness: Optional[Dict], record: Optional[str]) 
         part = part.strip()
         if "=" in part:
             k, _, v = part.partition("=")
-            tags[k.strip().lower()] = v.strip()
+            tags.setdefault(k.strip().lower(), v.strip())
 
     deprecated = readiness.get("deprecated_tags", [])
     new_tags = readiness.get("new_tags", {})
@@ -3538,6 +3594,9 @@ _REPORT_URI_NO_MAILTO = ("rua address missing 'mailto:'", "ruf address missing '
 def _report_uri_unusable(raw: Dict) -> bool:
     """True when a rua or ruf address lacks mailto:, so receivers send
     nothing to it. The engine files it as a warning issue."""
+    if raw.get("rua") and raw.get("rua_usable") is False:
+        # No address in rua can receive a report ("rua=mailto:").
+        return True
     return any((i.get("issue") or "").startswith(_REPORT_URI_NO_MAILTO)
                for i in raw.get("issues", []))
 
@@ -4295,6 +4354,13 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
                 "reject all mail that fails authentication. Reporting is optional because "
                 "there is no legitimate mail to monitor."
             )
+        elif _report_uri_unusable(raw):
+            fix = (
+                "Give rua a working address first (mailto: followed by a mailbox); as "
+                "published it receives no reports, so there is nothing to review. "
+                "Then review the reports until every legitimate sender aligns before "
+                "moving to p=quarantine."
+            )
         elif not raw.get("rua"):
             fix = (
                 "Add an rua address first; without it there are no reports to review. "
@@ -4334,7 +4400,7 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
             part = part.strip()
             if "=" in part:
                 k, _, v = part.partition("=")
-                _parsed[k.strip().lower()] = v.strip()
+                _parsed.setdefault(k.strip().lower(), v.strip())
         _pol = _parsed.get("p", "").lower()
         config_warnings = _detect_dangerous_combinations(
             _parsed, _pol, is_no_mail=is_no_mail, domain=raw.get("domain", ""))
@@ -4605,13 +4671,16 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
         part = part.strip()
         if "=" in part:
             k, _, v = part.partition("=")
-            tags[k.strip().lower()] = v.strip()
+            tags.setdefault(k.strip().lower(), v.strip())
 
     policy = tags.get("p", "").lower()
-    sp = tags.get("sp")
-    np_val = tags.get("np")
+    # Policy words are case-insensitive (RFC 9989 section 4.8 writes them as
+    # plain ABNF literals), so sp=Reject is sp=reject (#357).
+    sp = (tags.get("sp") or "").lower() or None
+    np_val = (tags.get("np") or "").lower() or None
     rua = tags.get("rua")
     domain = raw.get("domain") or ""
+    _testing = tags.get("t", "").lower() == "y"
 
     pct_raw = tags.get("pct")
     try:
@@ -4779,6 +4848,9 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
     vectors.append(v3)
 
     # ── Vector 4: Reporting Intelligence Leakage ────────────
+    if raw.get("rua_usable") is False:
+        # rua with no mailbox in it ("rua=mailto:") is no reporting (#361).
+        rua = None
     report_dests = raw.get("report_destinations", [])
     has_unauthorized = any(d.get("authorized") is False for d in report_dests)
 
@@ -4848,7 +4920,31 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
     }
     _exposed_summary = " ".join(_route_sentence.get(v["name"], f"{v['name']} is exposed.")
                                 for v in exposed)
-    if exposed and usable:
+    if _testing:
+        # t=y (RFC 9989 section 4.7) asks receivers for one level below the
+        # published policy: reject becomes quarantine, quarantine becomes
+        # none. A vector read as closed by the policy text is at most partly
+        # closed, the same drop the tile and the headline apply (#358).
+        _t_note = (" t=y is set, so receivers on RFC 9989 apply one level less than "
+                   "this policy: quarantine instead of reject, nothing instead of "
+                   "quarantine.")
+        for v in vectors:
+            if v["name"] == "Reporting Intelligence":
+                continue
+            if v["status"] == "protected":
+                v.update(status="partial", color="amber",
+                         summary="Test mode (t=y) lowers this policy by one level.")
+            v["detail"] = (v.get("detail") or "") + _t_note
+        exposed = [v for v in vectors if v["status"] == "exposed"]
+        partial = [v for v in vectors if v["status"] == "partial"]
+    if not usable and not exposed:
+        # The card fails on a record receivers may discard, and every vector
+        # above was read from its policy text. "Low Risk" under "receivers
+        # ignore it" was the contradiction in #350 and #362.
+        overall = {"level": "high", "label": "High Risk", "color": "red",
+                   "summary": ("The DMARC record has an error, so receivers may not "
+                               "apply the policy read below.")}
+    elif exposed and usable:
         overall = {"level": "moderate", "label": "Moderate Risk", "color": "amber",
                    "summary": _exposed_summary}
     elif len(exposed) >= 2:
@@ -4940,7 +5036,7 @@ def _build_dmarc_tag_breakdown(record: str, raw: Dict) -> Optional[List[Dict]]:
         part = part.strip()
         if "=" in part:
             k, _, v = part.partition("=")
-            tags[k.strip().lower()] = v.strip()
+            tags.setdefault(k.strip().lower(), v.strip())
 
     policy = tags.get("p", "").lower()
     breakdown: List[Dict] = []
@@ -6337,7 +6433,7 @@ def _build_record_builder(
         part = part.strip()
         if "=" in part:
             k, _, v = part.partition("=")
-            rec_tags[k.strip().lower()] = v.strip()
+            rec_tags.setdefault(k.strip().lower(), v.strip())
 
     recommended, changes = _dmarc_end_state(rec_tags, domain, no_mail)
 

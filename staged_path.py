@@ -19,6 +19,7 @@ does not ask for enforcement.
 """
 from typing import Callable, Dict, List, Optional
 
+import re
 import plan_records
 from plan_records import parse_tags
 
@@ -44,7 +45,10 @@ _WAIT = "at least two weeks (longer if something mails you monthly, such as invo
 def _usable_rua(rec: str) -> bool:
     for k, v in parse_tags(rec):
         if k == "rua" and v and not plan_records.has_placeholder(v):
-            return any(u.strip().lower().startswith(("mailto:", "https:")) for u in v.split(","))
+            # A mailbox: receivers send aggregate reports to mailto: URIs
+            # only, and "mailto:" with no address receives nothing (#361).
+            return any(re.match(r"(?i)mailto:[^@\s]+@[^@\s!]+\.[^@\s!]+", u.strip())
+                       for u in v.split(","))
     return False
 
 

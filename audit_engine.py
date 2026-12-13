@@ -1026,10 +1026,25 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
     # record at all, and an empty list for one that conforms. Only a near miss
     # comes back with reasons, and case is the only one DMARC can have, since
     # its ABNF already permits *WSP around the equals sign.
+    _has_valid_record = any(is_dmarc_version_tag(r) for r in dmarc_recs)
     for _r in dmarc_recs:
         if version_tag_deviations(
             _r, "DMARC1", allow_whitespace=True, case_sensitive=True
         ):
+            if _has_valid_record:
+                # RFC 9989 section 4.10 step 2 discards a record whose
+                # version tag is wrong, and the valid record beside it is
+                # the one receivers apply. Failing the card said receivers
+                # ignore a policy they enforce (#353).
+                _add_issue(
+                    "info",
+                    f"A second TXT record at {dmarc_fqdn} starts with lowercase v=dmarc1",
+                    "Receivers discard it, because the version tag is case "
+                    "sensitive, and apply the valid DMARC record published beside "
+                    "it. It does nothing, and it is confusing to leave in place.",
+                    f"Delete the TXT record at {dmarc_fqdn} that starts with v=dmarc1.",
+                )
+                continue
             _add_fatal_syntax(
                 "Lowercase v=dmarc1 detected",
                 "Lowercase v=dmarc1 detected. RFC 7489 requires uppercase. "
@@ -1170,6 +1185,34 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
     # Records reaching here have already passed the strict v=DMARC1 filter.
     stripped = record.strip()
 
+    # 3b. Characters outside printable ASCII. RFC 9989 section 4.8 allows
+    # only SP and HTAB as whitespace and ALPHA in tag names, so a
+    # non-breaking space after a semicolon (pasted from a web page) makes the
+    # next tag unreadable: a receiver sees no p= and applies no policy. Every
+    # parser here used str.strip(), which removes Unicode whitespace too, and
+    # graded the record Pass (#350).
+    _odd = [(i, ch) for i, ch in enumerate(record)
+            if not (" " <= ch <= "~" or ch == "\t")]
+    if _odd:
+        _pos, _ch = _odd[0]
+        _before = record[:_pos].rstrip()[-12:]
+        _name = ("a non-breaking space" if _ch == "\u00a0"
+                 else "an invisible or non-ASCII space" if _ch.isspace()
+                 else "a non-ASCII character")
+        result["non_ascii_record"] = True
+        _add_fatal_syntax(
+            f"The record contains {_name} (U+{ord(_ch):04X})",
+            f"There is {_name} (U+{ord(_ch):04X}) after \"{_before}\""
+            + (f", and {len(_odd) - 1} more like it" if len(_odd) > 1 else "")
+            + ". DMARC allows only ordinary spaces and tabs around tags (RFC 9989 "
+            "section 4.8), so receivers cannot read the tag that follows it. "
+            "This usually comes from pasting the record out of a web page or a "
+            "word processor.",
+            "Retype the record with ordinary spaces: "
+            + re.sub(r"\s+", " ", "".join(
+                " " if (c.isspace() or not (" " <= c <= "~")) else c for c in record)).strip(),
+        )
+
     # 3c. Separator errors (dmarc.org: colons, slashes, missing semicolons)
     # Check for colons used as separators (v=DMARC1: p=none: ...)
     if re.search(r"DMARC1\s*:", stripped, re.IGNORECASE):
@@ -1181,7 +1224,9 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
         )
 
     # Check for forward-slash separators (v=DMARC1/; p=none/;)
-    if "/;" in record:
+    # A report URI may end in a slash (rua=mailto:a@b.test,https://r.b.test/;
+    # RFC 9989 section 4.7 allows any URI), so URIs are taken out first.
+    if "/;" in re.sub(r"[A-Za-z][A-Za-z0-9+.-]*:[^,;\s]*", "", record):
         _add_fatal_syntax(
             "Forward-slash characters before semicolons",
             "The record contains '/;' sequences, likely confusing forward-slash "
@@ -1508,7 +1553,20 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
         # Check each address has mailto: prefix
         rua_addrs = [a.strip() for a in raw_rua.split(",")]
         for addr in rua_addrs:
-            if addr and not addr.lower().startswith("mailto:"):
+            if addr and re.match(r"(?i)https?:", addr):
+                # A URI, so not a syntax fault, but receivers send aggregate
+                # reports by mail only. "Change to rua=mailto:https://..."
+                # was the fix offered for it.
+                _add_issue(
+                    "info",
+                    f"rua lists a web address: {addr}",
+                    "Receivers send DMARC aggregate reports by email, to mailto: "
+                    "addresses only. A web address in rua is skipped, so it "
+                    "receives nothing.",
+                    f"Remove {addr} from rua, or replace it with the mailbox "
+                    "your reporting service gave you.",
+                )
+            elif addr and not addr.lower().startswith("mailto:"):
                 _add_issue(
                     "warning",
                     f"rua address missing 'mailto:' prefix: {addr}",
@@ -1519,6 +1577,21 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                 )
             elif addr and "!" in addr[7:]:
                 _emit_size_modifier_info(result, "rua", addr)
+        # Every address has its mailto: and none is an address: "rua=mailto:"
+        # counted as working reporting on the card and in the staged path (#361).
+        result["rua_usable"] = _is_rua_syntactically_valid(raw_rua)
+        if not result["rua_usable"] and all(
+                re.match(r"(?i)(mailto|https?):", a) for a in rua_addrs if a):
+            _add_issue(
+                "warning",
+                f"rua names no address that can receive reports: rua={raw_rua}",
+                "The rua tag is there, but nothing in it is a mailbox "
+                "(mailto: followed by an address), so receivers have nowhere to "
+                "send aggregate reports and you see nothing about who sends as "
+                "this domain.",
+                "Set rua to a real mailbox, for example rua=mailto:dmarc-reports@"
+                + domain,
+            )
 
     # 6d. ruf (forensic reports)
     raw_ruf = tags.get("ruf", "")
@@ -1943,7 +2016,15 @@ def _validate_dmarc_strict(record: str, dmarc_records_count: int = 1) -> Dict:
             uri_stripped = uri.strip()
 
             # URI schemes are case-insensitive (RFC 3986 section 3.1).
-            if not uri_stripped.lower().startswith("mailto:"):
+            if re.match(r"(?i)https?:", uri_stripped):
+                # A valid URI (RFC 9989 section 4.8 dmarc-uri = URI), just
+                # not one reports are sent to. "Correct format:
+                # mailto:https://..." was the advice printed for it.
+                _add("uri_validation", "URI_NO_MAILTO", "warn",
+                     f"{tag_name} lists the web address {uri_stripped}. Receivers send "
+                     "reports to mailto: addresses only, so it receives nothing.")
+                all_valid = False
+            elif not uri_stripped.lower().startswith("mailto:"):
                 _add("uri_validation", "URI_NO_MAILTO", "fail",
                      f"{tag_name}={uri_stripped} is not a valid URI. Must start with mailto:. "
                      f"Correct format: mailto:{uri_stripped}. Older tools silently accept it. "
@@ -7311,6 +7392,17 @@ def _build_resilience_analysis(
             "No DMARC record found. Without DMARC, there is no policy telling receivers "
             "what to do with messages that fail SPF and DKIM. Receivers have no policy for "
             "mail that fails authentication for this domain."
+        )
+    elif any(e.get("severity") == "error" for e in raw_dmarc.get("syntax_errors") or []):
+        # The DMARC card fails on these (a duplicated tag, an unreadable
+        # separator, a character receivers cannot parse). Reading the policy
+        # out of such a record said "DMARC is enforcing" beside a headline
+        # that said receivers ignore it (#362).
+        dmarc_status = "none"
+        dmarc_note = (
+            "A DMARC record is published, but it has an error that can make "
+            "receivers ignore it (see the DMARC card), so this audit does not "
+            "count its policy as enforced."
         )
     elif dmarc_policy == "reject":
         dmarc_status = "reject"

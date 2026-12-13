@@ -170,7 +170,13 @@ def _parse_dmarc_tags(record: str) -> Dict[str, str]:
         part = part.strip()
         if "=" in part:
             key, _, val = part.partition("=")
-            tags[key.strip().lower()] = val.strip()
+            # First occurrence wins on a duplicate, as in audit_engine.
+            # Policy words are case-insensitive (RFC 9989 section 4.8), so
+            # sp=REJECT is reported and compared as reject (#357).
+            key, val = key.strip().lower(), val.strip()
+            if key in ("p", "sp", "np", "psd", "t", "adkim", "aspf"):
+                val = val.lower()
+            tags.setdefault(key, val)
     return tags
 
 
