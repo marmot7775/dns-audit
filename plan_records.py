@@ -103,6 +103,27 @@ def parse_tags(rec: Optional[str]) -> List[tuple]:
     return pairs
 
 
+def dmarc_repair(rec: Optional[str]) -> Optional[str]:
+    """A DMARC record with two mechanical faults taken out: characters
+    receivers cannot parse (a non-breaking space) become ordinary spaces, and
+    a duplicated tag keeps its first value. None when neither fault is there,
+    or when what is left is still not a record (no v=DMARC1 first, no p=)."""
+    text = rec or ""
+    clean = "".join(c if (" " <= c <= "~") else " " for c in text)
+    pairs, seen, dropped = [], set(), False
+    for k, v in parse_tags(clean):
+        if k in seen:
+            dropped = True
+            continue
+        seen.add(k)
+        pairs.append((k, v))
+    if not dropped and clean == text:
+        return None
+    if not pairs or pairs[0] != ("v", "DMARC1") or "p" not in seen:
+        return None
+    return "; ".join(f"{k}={v}" for k, v in pairs)
+
+
 def edit_tag_list(rec: Optional[str], set_tags: Optional[Dict[str, str]] = None,
                   remove=(), first: Optional[str] = None) -> Optional[str]:
     """The record with only the named tags changed, in its own order.
@@ -366,8 +387,32 @@ def makes_enforcing(current: Optional[str], new: Optional[str]) -> bool:
     failing mail where the published record asks for less."""
     if not new:
         return False
-    before = policy_levels(current) if current else (0, 0, 0)
-    return any(n > c and n >= 1 for n, c in zip(policy_levels(new), before))
+    before = effective_levels(current) if current else (0, 0, 0)
+    return any(n > c and n >= 1 for n, c in zip(effective_levels(new), before))
+
+
+def effective_levels(rec: Optional[str]) -> tuple:
+    """policy_levels as receivers apply them. t=y asks for one level less
+    (RFC 9989 section 4.7). pct=0 does the same at RFC 7489 receivers, and a
+    pct below 100 leaves part of the failing mail a level lower, counted here
+    as half a level. So taking pct=5 or t=y out of a p=reject record is a
+    rise in enforcement and waits behind the sender steps (#356)."""
+    levels = policy_levels(rec)
+    tags = {}
+    for k, v in parse_tags(rec):
+        tags.setdefault(k, v.lower())
+    drop = 0.0
+    if tags.get("t") == "y":
+        drop = 1.0
+    try:
+        pct = int(tags["pct"]) if tags.get("pct") else 100
+    except ValueError:
+        pct = 100
+    if pct <= 0:
+        drop = max(drop, 1.0)
+    elif pct < 100:
+        drop = max(drop, 0.5)
+    return tuple(max(lv - drop, 0) for lv in levels)
 
 
 def is_under(host: str, domain: str) -> bool:

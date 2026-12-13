@@ -66,6 +66,15 @@ def values_match(expect: str, found: str) -> bool:
     if kind in _TAG_RECORDS:
         if _kind(found) != kind:
             return False
+        if kind == "v=dmarc1":
+            # Never confirm a record the audit of the same zone fails: the
+            # version tag is case sensitive (RFC 9989 section 4.7), and a
+            # duplicated tag breaks the record (#363).
+            if not dns_tools.is_dmarc_version_tag(found):
+                return False
+            _names = [k for k, _ in plan_records.parse_tags(found)]
+            if len(_names) != len(set(_names)):
+                return False
         want, have = _tags(expect), _tags(found)
         if plan_records.has_placeholder(want.get("rua")) or plan_records.has_placeholder(want.get("ruf")):
             for tag in ("rua", "ruf"):
