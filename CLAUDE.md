@@ -118,6 +118,12 @@
     The labels do not carry enough to tell a crawler from a person, so any
     reader that tries to re-derive bot status from `ua` gets nothing. Read the
     `bot` field.
+  - Visit notes (source "tool", visit true): the two sister tools send one
+    per page load, and since 2026-12-14 so does every page of this site
+    (tool "dns-audit", from static/theme.js), with `page` from the closed set
+    server._visit_pages() and `ref`, the host that linked the visitor here. An
+    audit line's own `ref` is always dns-audit.com, so the visit note is the
+    only place an outside referrer shows; join it to audits on `vid`.
   - `tools/rewrite_audit_log_ua.py` applies the same transformation to stored
     history (audit.log and audit.log.N). It backs up originals, leaves entries that
     already have a bot flag alone, and prints before and after line counts.

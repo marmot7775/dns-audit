@@ -43,3 +43,20 @@
         init();
     }
 })();
+
+// One visit note per page load, the same note the two sister tools send:
+// that a page was opened, which page, and the host that linked here. The
+// server keeps the page only when it is one this site serves, and the
+// privacy page lists every field. An audit writes its own line.
+(function () {
+    try {
+        var note = { tool: 'dns-audit', visit: true, page: location.pathname };
+        if (document.referrer) {
+            var host = new URL(document.referrer).hostname;
+            if (host && host !== location.hostname) note.ref = host;
+        }
+        // text/plain, like the sister tools, so the body needs no preflight.
+        fetch('/api/usage', { method: 'POST', keepalive: true, body: JSON.stringify(note),
+                              headers: { 'Content-Type': 'text/plain' } }).catch(function () {});
+    } catch (e) { /* no note: the page works the same */ }
+})();

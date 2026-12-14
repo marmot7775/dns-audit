@@ -48,6 +48,12 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
     lists fo= when it drops it.
 
 ### Added
+- Each page of the site sends one visit note when it opens: the page, from
+  the closed set of pages the site serves, and the host that linked the
+  visitor here. Until now a reader who ran no audit left no line, and an
+  outside referrer was never recorded, because an audit request's Referer is
+  always this site. The privacy page lists the note and the changed timing
+  for addresses held in memory.
 - SEO site audit fixes ([doc](docs/history/seo-site-audit.md)): the home page
   shows the four questions its FAQPage markup describes, every article ends
   with links to the other six, and `/llms.txt` lists the three tools.
