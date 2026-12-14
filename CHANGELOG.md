@@ -9,15 +9,20 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
 
 ## [Unreleased]
 
-### Added
-- Each page of the site sends one visit note when it opens: the page, from
-  the closed set of pages the site serves, and the host that linked the
-  visitor here. Until now a reader who ran no audit left no line, and an
-  outside referrer was never recorded, because an audit request's Referer is
-  always this site. The privacy page lists the note and the changed timing
-  for addresses held in memory.
+### Changed
+- The sender map starts when the DKIM check has its answer, beside the other
+  checks, and no longer after the slowest of them. A full audit used to wait
+  for the certificate log read and then add the map's seconds on top; two
+  test domains went from 9.1 to 7.0 and from 7.7 to 6.1 seconds. A zone that
+  dropped the DKIM sweep's probes still gets no map.
+- A name that is a CNAME to a target that does not exist is refused with a
+  message that says so, in place of "does not exist, verify the spelling".
 
 ### Fixed
+- Share menu: Escape closes it from the moment it shows (2026-12-14). The
+  listener waited on a timer, so a key pressed before the timer ran left the
+  menu open. That made the menu's test fail in CI three runs out of four on
+  2026-12-14.
 - Eight wrong verdicts found by testing live domains on 2026-11-28:
   - Subdomain probe: a name counts as existing only when it answers with
     records. Zones with compact denial (RFC 9824, Cloudflare's DNSSEC
@@ -43,6 +48,12 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
     lists fo= when it drops it.
 
 ### Added
+- Each page of the site sends one visit note when it opens: the page, from
+  the closed set of pages the site serves, and the host that linked the
+  visitor here. Until now a reader who ran no audit left no line, and an
+  outside referrer was never recorded, because an audit request's Referer is
+  always this site. The privacy page lists the note and the changed timing
+  for addresses held in memory.
 - SEO site audit fixes ([doc](docs/history/seo-site-audit.md)): the home page
   shows the four questions its FAQPage markup describes, every article ends
   with links to the other six, and `/llms.txt` lists the three tools.

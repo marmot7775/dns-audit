@@ -948,6 +948,19 @@ from dns_tools import get_uncached_resolver
 _preflight_resolver = get_uncached_resolver(5, lifetime=3)
 
 
+def _dangling_alias_target(error: dns.resolver.NXDOMAIN, domain: str) -> Optional[str]:
+    """The name a CNAME at `domain` points to, when the NXDOMAIN is the
+    target's and not the domain's own. None for a plain NXDOMAIN, and for
+    one raised without the responses dnspython's resolver attaches."""
+    try:
+        target = str(error.canonical_name).rstrip(".").lower()
+    except Exception:
+        return None
+    if not target or target == domain.rstrip(".").lower():
+        return None
+    return target if DOMAIN_PATTERN.match(target) else None
+
+
 def _preflight_dns_check(domain: str) -> Optional[Dict]:
     """Quick DNS existence check before running the full audit.
 
@@ -964,7 +977,21 @@ def _preflight_dns_check(domain: str) -> Optional[Dict]:
             _preflight_resolver.resolve(domain, "SOA")
         except dns.resolver.NoAnswer:
             _preflight_resolver.resolve(domain, "NS")
-    except dns.resolver.NXDOMAIN:
+    except dns.resolver.NXDOMAIN as e:
+        target = _dangling_alias_target(e, domain)
+        if target:
+            # The name itself is published: it is a CNAME whose target is
+            # gone. "Does not exist, check the spelling" sent the reader to
+            # look for a typo that is not there.
+            return {
+                **_err_base,
+                "error": "domain_not_found",
+                "error_message": (
+                    f"'{domain}' is an alias (CNAME) for '{target}', and that name does not "
+                    "exist in DNS. The alias points at nothing, so there is nothing to audit. "
+                    "Fix or remove the CNAME at your DNS host, or audit the parent domain."
+                ),
+            }
         return {
             **_err_base,
             "error": "domain_not_found",
