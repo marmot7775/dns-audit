@@ -310,7 +310,9 @@ def fake_dns(zone, mta_sts_policy=None, ct_certs=None, bimi_logo=None):
     # A test that audits one domain against two zones must not be answered
     # from the first zone's selector probes (dns_tools.resolve_probe).
     import dns_tools
+    import sendermap_adapter
     dns_tools.clear_probe_memo()
+    sendermap_adapter.clear_network_memory()
 
     def _method(self, name, rdtype="A", *args, **kwargs):
         return zone.resolve(name, rdtype, *args, **kwargs)
@@ -428,7 +430,9 @@ def reset_probe_memo():
     """Forget shared DKIM selector answers between tests, which reuse domain
     names across different zones (dns_tools.resolve_probe)."""
     import dns_tools
+    import sendermap_adapter
     dns_tools.clear_probe_memo()
+    sendermap_adapter.clear_network_memory()
     yield
 
 
