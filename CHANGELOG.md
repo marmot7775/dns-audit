@@ -10,6 +10,10 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
 ## [Unreleased]
 
 ### Fixed
+- Share menu: Escape closes it from the moment it shows (2026-12-14). The
+  listener waited on a timer, so a key pressed before the timer ran left the
+  menu open. That made the menu's test fail in CI three runs out of four on
+  2026-12-14.
 - Eight wrong verdicts found by testing live domains on 2026-11-28:
   - Subdomain probe: a name counts as existing only when it answers with
     records. Zones with compact denial (RFC 9824, Cloudflare's DNSSEC
