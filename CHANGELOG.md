@@ -9,6 +9,11 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
 
 ## [Unreleased]
 
+### Changed
+- A result with nothing required to fix opens its list of checks, so a
+  domain that passes shows what it passed. The list still starts closed
+  when the plan has a fix in it.
+
 ### Fixed
 - Eight wrong verdicts found by testing live domains on 2026-11-28:
   - Subdomain probe: a name counts as existing only when it answers with

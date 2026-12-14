@@ -6,6 +6,7 @@ The browser checks render the Doc 38 fixture zone in headless Chromium
 through renderResults(), as tests/test_results_page_hierarchy.py does; they
 skip where Chromium is not installed, and CI installs it.
 """
+import copy
 import io
 import os
 import re
@@ -228,6 +229,49 @@ def test_a_new_audit_closes_the_section_again(browser, fixture_result):
         assert page.get_attribute("#tech-toggle", "aria-expanded") == "true"
         _render(page, fixture_result, open_checks=False)
         assert page.get_attribute("#tech-toggle", "aria-expanded") == "false"
+    finally:
+        ctx.close()
+
+
+def _with_plan(fixture_result, keep):
+    """The fixture with only the plan rows `keep` accepts."""
+    data = copy.deepcopy(fixture_result)
+    data["security_roadmap"]["items"] = [i for i in data["security_roadmap"]["items"] if keep(i)]
+    return data
+
+
+def _is_optional(item):
+    # app.js isOptionalPlanItem, for the rows this fixture holds.
+    if isinstance(item.get("optional"), bool):
+        return item["optional"]
+    return item.get("priority") == "low" or item.get("status") == "absent"
+
+
+def test_a_result_with_nothing_required_shows_its_checks(browser, fixture_result):
+    """With only optional extras in the plan, the checks are the answer. They
+    sat behind the closed toggle, so a domain that passed everything showed a
+    plan row for a nicety and none of what it had passed."""
+    for keep in (_is_optional, lambda i: False):
+        ctx, page, errors = _page(browser, "dark", 1280)
+        try:
+            _render(page, _with_plan(fixture_result, keep), open_checks=False)
+            assert page.get_attribute("#tech-toggle", "aria-expanded") == "true"
+            assert page.text_content("#tech-toggle-label") == "Hide all 12 checks"
+            assert page.locator("#results-list .result-card").first.is_visible()
+            assert errors == []
+        finally:
+            ctx.close()
+
+
+def test_one_required_fix_keeps_the_checks_closed(browser, fixture_result):
+    required = [i for i in fixture_result["security_roadmap"]["items"] if not _is_optional(i)]
+    assert required, "the fixture needs a required plan row"
+    ctx, page, errors = _page(browser, "dark", 1280)
+    try:
+        _render(page, _with_plan(fixture_result, lambda i: i == required[0] or _is_optional(i)),
+                open_checks=False)
+        assert page.get_attribute("#tech-toggle", "aria-expanded") == "false"
+        assert errors == []
     finally:
         ctx.close()
 
