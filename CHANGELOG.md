@@ -94,14 +94,15 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
   sentry-sdk stays on 2.x: 3.0 removes `sentry_sdk.scrubber`, which the
   privacy filter in server.py is built on, so that move needs its own
   change with tests/test_sentry_privacy.py reworked.
-- sendermap 0.1.17 (was 0.1.16, 2026-12-14). Who sends as you no longer
+- sendermap 0.1.18 (was 0.1.16, 2026-12-14). Who sends as you no longer
   waits on Team Cymru's network lookups before it checks sending subdomains.
   Those lookups were the slowest part of a map (a first answer often took 2
   to 5 seconds or never came, measured from the droplet), so the map with
   subdomains often ran past its 8 second budget and the domain-only map
   stood in. A failed network lookup is asked once more, and the answers are
   kept for a day across audits. The map's own DKIM sweep now stops when a
-  zone drops queries.
+  zone drops queries. 0.1.18 also refuses a public suffix such as co.uk as
+  not a domain, and brings the publicsuffixlist package with it.
 - The two sender maps an audit runs at once (with and without subdomains)
   share one set of lookups. Before, every question both asked at the domain
   itself went to the resolver twice, apart from DKIM selectors, which the
