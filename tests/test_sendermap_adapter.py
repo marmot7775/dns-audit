@@ -198,7 +198,10 @@ def test_map_senders_asks_dns_only_with_and_without_subdomains(monkeypatch):
     assert map_senders("example.test", 5) == "with"
     assert sorted((k["use_web"], k["use_subdomains"], k["use_ct"]) for k in seen) == [
         (False, False, False), (False, True, False)]
-    assert all(isinstance(k["resolver"], AuditResolver) for k in seen)
+    # Both maps ask through one set of lookups, over the audit's resolver.
+    shared = seen[0]["resolver"]
+    assert seen[1]["resolver"] is shared
+    assert isinstance(shared._resolver._resolver, AuditResolver)
     assert all(k["checked_at"].tzinfo is not None for k in seen)
 
 
@@ -266,5 +269,27 @@ def test_a_map_past_its_budget_leaves_the_shared_pool_working(monkeypatch):
 
     monkeypatch.setattr(sendermap_adapter, "map_domain", quick)
     assert map_senders("quick.test", 5) == "answer"
-    # Two maps per audit (with and without subdomains), each asking once.
-    assert calls[:2] == ["slow.test", "slow.test"] and set(calls[2:]) == {"quick.test"}
+    # Two maps per audit (with and without subdomains), sharing one answer.
+    assert calls == ["slow.test", "quick.test"]
+
+
+def test_the_two_maps_ask_each_question_once():
+    """map_senders runs a map with subdomains and one without, at once. They
+    ask the same questions at the domain itself, so they share one set of
+    lookups: no name and type goes to the resolver twice."""
+    from collections import Counter
+
+    from conftest import FakeZone, fake_dns
+
+    zone = FakeZone()
+    zone.add("twomaps.test", "MX", [(10, "mx.twomaps.test.")])
+    zone.add("twomaps.test", "TXT", ["v=spf1 ip4:203.0.113.0/24 -all"])
+    zone.add("mail.twomaps.test", "TXT", ["v=spf1 -all"])
+    with fake_dns(zone):
+        smap = map_senders("twomaps.test", 20)
+    assert smap is not None
+    assert smap.subdomains_checked == ("mail.twomaps.test",)
+    # Team Cymru's names may go out twice: a failed lookup there is retried.
+    asked = Counter(q for q in zone.queries if "cymru" not in str(q[0]))
+    assert asked["twomaps.test", "TXT"] == 1
+    assert [q for q, n in asked.items() if n > 1] == []

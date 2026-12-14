@@ -23,7 +23,7 @@ from typing import Any, Dict, Iterable, Optional, Tuple
 import dns.exception
 import dns.rdata
 import dns.resolver
-from sendermap.dns import Answer, Status, norm
+from sendermap.dns import Answer, Lookups, Memory, Remembering, Status, norm
 # SystemResolver's own rendering rules, so an answer reads the same here as
 # from Sendermap's resolver: TXT strings joined, MX as "preference host",
 # names lowercased without the trailing dot, the CNAME chain in order.
@@ -51,6 +51,17 @@ MAP_THREADS = 8
 # can never exceed what AUDIT_THREAD_CEILING counts for them.
 _MAP_EXECUTOR = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_AUDITS * MAP_THREADS,
                                    thread_name_prefix="sendermap")
+
+
+# Team Cymru's answers (who announces an address in SPF), kept for a day
+# across audits by sendermap.dns.Remembering. Its servers are the slowest a
+# map asks: a first answer often takes seconds or never comes, and the same
+# senders' ranges turn up in audit after audit.
+_NETWORK_MEMORY: Memory = {}
+
+
+def clear_network_memory() -> None:
+    _NETWORK_MEMORY.clear()
 
 
 class AuditResolver:
@@ -135,10 +146,15 @@ def map_senders(domain: str, budget_seconds: float) -> Optional[SenderMap]:
     """
     loop = asyncio.new_event_loop()
     checked_at = datetime.now(timezone.utc)
+    # One set of lookups under both maps. They ask the same questions at the
+    # domain itself, and each map's own cache cannot see the other's: before
+    # this every one of those went out twice, at the same moment.
+    shared = Lookups(Remembering(AuditResolver(), memory=_NETWORK_MEMORY),
+                     concurrency=MAP_THREADS)
     full, apex = (loop.create_task(map_domain(
         domain,
         checked_at=checked_at,
-        resolver=AuditResolver(),
+        resolver=shared,
         use_web=False,
         use_subdomains=subdomains,
         use_ct=False,
