@@ -389,11 +389,19 @@ def makes_enforcing(current: Optional[str], new: Optional[str]) -> bool:
     failing mail where the published record asks for less."""
     if not new:
         return False
-    before = effective_levels(current) if current else (0, 0, 0)
-    return any(n > c and n >= 1 for n, c in zip(effective_levels(new), before))
+    # Receivers differ: some honor pct and ignore t, some the reverse. A
+    # change that stiffens any one population is enforcing.
+    for honor_t, honor_pct in ((True, True), (True, False), (False, True)):
+        before = (effective_levels(current, honor_t, honor_pct)
+                  if current else (0, 0, 0))
+        after = effective_levels(new, honor_t, honor_pct)
+        if any(n > c and n > 0 for n, c in zip(after, before)):
+            return True
+    return False
 
 
-def effective_levels(rec: Optional[str]) -> tuple:
+def effective_levels(rec: Optional[str], honor_t: bool = True,
+                     honor_pct: bool = True) -> tuple:
     """policy_levels as receivers apply them. t=y asks for one level less
     (RFC 9989 section 4.7). pct=0 does the same at RFC 7489 receivers, and a
     pct below 100 leaves part of the failing mail a level lower, counted here
@@ -408,13 +416,15 @@ def effective_levels(rec: Optional[str]) -> tuple:
         # best (RFC 9989 section 4.10.1), so fixing it turns the policy on.
         return (0, 0, 0)
     drop = 0.0
-    if tags.get("t") == "y":
+    if honor_t and tags.get("t") == "y":
         drop = 1.0
     try:
         pct = int(tags["pct"]) if tags.get("pct") else 100
     except ValueError:
         pct = 100
-    if pct <= 0:
+    if not honor_pct:
+        pass
+    elif pct <= 0:
         drop = max(drop, 1.0)
     elif pct < 100:
         drop = max(drop, 0.5)

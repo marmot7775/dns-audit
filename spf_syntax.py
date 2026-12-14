@@ -182,8 +182,18 @@ def term_error(term: str) -> Optional[str]:
 def record_errors(record: str) -> list:
     """(term, problem) for every term of `record` that is a syntax error."""
     out = []
+    seen = {}
     for term in (record or "").split():
         problem = term_error(term)
         if problem:
             out.append((term, problem))
+            continue
+        # RFC 7208 section 6: redirect and exp MUST NOT appear more than
+        # once. Other (unknown) modifiers may repeat.
+        name, eq, _ = term.partition("=")
+        name = name.lower()
+        if eq and name in ("redirect", "exp"):
+            seen[name] = seen.get(name, 0) + 1
+            if seen[name] > 1:
+                out.append((term, f"{name}= appears more than once"))
     return out
