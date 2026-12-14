@@ -208,3 +208,18 @@ def test_the_step_check_does_not_confirm_a_record_the_audit_fails(found):
 
 def test_the_step_check_still_reads_policy_words_loosely():
     assert step_check.values_match("v=DMARC1; p=reject", "v=DMARC1;p=Reject")
+
+
+def test_partial_quarantine_increase_is_enforcing():
+    assert plan_records.makes_enforcing(
+        "v=DMARC1; p=quarantine; sp=none; pct=50",
+        "v=DMARC1; p=quarantine; sp=quarantine; pct=50")
+    assert not plan_records.makes_enforcing(
+        "v=DMARC1; p=quarantine; sp=none; pct=50",
+        "v=DMARC1; p=quarantine; sp=none; pct=50; rua=mailto:d@t.test")
+
+
+def test_pct_removal_held_when_t_dominates():
+    assert plan_records.makes_enforcing(
+        "v=DMARC1; p=none; sp=reject; t=y; pct=5",
+        "v=DMARC1; p=none; sp=reject; t=y")
