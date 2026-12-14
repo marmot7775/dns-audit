@@ -84,3 +84,23 @@ def test_share_button_exposes_its_menu_and_escape_returns_focus(browser, fixture
         assert errors == []
     finally:
         ctx.close()
+
+
+def test_escape_closes_the_share_menu_from_the_moment_it_shows(browser, fixture_result):
+    """The Escape listener waited on a timer, so a key that arrived before the
+    timer ran left the menu open: here, a key in the same task as the click."""
+    ctx, page, errors = _page(browser, "dark", 1280)
+    try:
+        _render(page, fixture_result, open_checks=False)
+        left_open = page.evaluate("""() => {
+            document.getElementById('share-btn').click();
+            const menu = document.getElementById('share-dropdown');
+            menu.querySelector('.share-option').dispatchEvent(
+                new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+            return !!document.getElementById('share-dropdown');
+        }""")
+        assert not left_open
+        assert page.evaluate("document.getElementById('share-btn').getAttribute('aria-expanded')") == "false"
+        assert errors == []
+    finally:
+        ctx.close()

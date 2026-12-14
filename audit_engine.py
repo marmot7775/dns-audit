@@ -6696,6 +6696,39 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             future = _shared_executor.submit(run_fn)
             _p2_futures[future] = (key, transform_fn, label)
 
+    # --- Sender map (Sendermap), started here and read after Phase 2 ---
+    # The map starts as soon as the DKIM check has its answer, beside the
+    # rest of Phase 2, and no longer after the slowest of them. On a full
+    # audit the certificate log read takes most of the wall clock, and the
+    # map used to wait for it and then add its own seconds on top. It still
+    # starts after DKIM: the map reads the selector answers the sweep cached,
+    # and a zone that dropped the sweep's probes gets no map (Doc 72).
+    sender_map = None
+    _email_checks = {"dmarc", "spf", "dkim", "mx"}
+    _map_in_scope = scope_set is None or bool(scope_set & _email_checks)
+    _map_run: Dict[str, Any] = {}
+
+    def _start_map():
+        if _map_run or not _map_in_scope or _time_up():
+            return
+        # Doc 72: a zone that dropped the DKIM sweep's probes keeps dropping
+        # for seconds after, so the map would spend its whole budget on
+        # silence. It is not drawn, and the panel says the nameservers
+        # stopped answering.
+        if (raw_results.get("dkim") or {}).get("stopped_reason") == "queries_dropped":
+            return
+        budget: float = SENDER_MAP_BUDGET
+        if deadline is not None:
+            budget = min(budget, deadline - time.monotonic())
+        if budget <= 0:
+            return
+        _map_run["budget"] = budget
+        _map_run["started"] = time.monotonic()
+        _map_run["future"] = _shared_executor.submit(map_senders, domain, budget)
+
+    if not any(key == "dkim" for key, _t, _l in _p2_futures.values()):
+        _start_map()
+
     # Desired card ordering (DKIM inserted at position 2 later)
     _CARD_ORDER = ["mta_sts", "tls_rpt", "bimi", "dnssec", "caa",
                     "nameservers", "dane", "ct"]
@@ -6725,6 +6758,8 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                 log.warning("%s check failed: %s", label, e, exc_info=True)
                 errors.append(f"{label}: check failed")
                 _p2_cards[key] = _error_card(label, e)
+            if key == "dkim":
+                _start_map()
             _notify(label)
     except FuturesTimeoutError:
         # The batch budget expired. Everything still unfinished gets the same
@@ -6753,32 +6788,24 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         except Exception:
             log.warning("CT against CAA comparison failed", exc_info=True)
 
-    # --- Sender map (Sendermap) ---
-    # After Phase 2, so the map reads the answers the checks cached, and
-    # before the DKIM card goes in, so the card names each key's provider
+    # --- Sender map (Sendermap), read ---
+    # Before the DKIM card goes in, so the card names each key's provider
     # from the map. A map that does not finish leaves the vendor panel not
-    # assessed: no vendors listed, no missing records claimed.
-    sender_map = None
-    _email_checks = {"dmarc", "spf", "dkim", "mx"}
-    _map_in_scope = scope_set is None or bool(scope_set & _email_checks)
-    # Doc 72: a zone that dropped the DKIM sweep's probes keeps dropping for
-    # seconds after, so the map would spend its whole budget on silence. It
-    # is not drawn, and the panel says the nameservers stopped answering.
+    # assessed: no vendors listed, no missing records claimed. A DKIM check
+    # that never finished (the batch budget ran out) starts the map here.
     _zone_dropping = (raw_results.get("dkim") or {}).get("stopped_reason") == "queries_dropped"
-    if _map_in_scope and not _time_up() and not _zone_dropping:
-        _map_budget: float = SENDER_MAP_BUDGET
-        if deadline is not None:
-            _map_budget = min(_map_budget, deadline - time.monotonic())
-        if _map_budget > 0:
-            try:
-                # map_senders keeps its own budget; this ceiling only guards
-                # a map that fails to give up.
-                sender_map = _run_with_timeout(map_senders, domain, _map_budget,
-                                               timeout=_map_budget + 2)
-            except FuturesTimeoutError:
-                log.warning("Sender map for %s exceeded its %gs budget", domain, _map_budget)
-            except Exception:
-                log.debug("Sender map failed", exc_info=True)
+    _start_map()
+    if _map_run:
+        try:
+            # map_senders keeps its own budget; this ceiling only guards a
+            # map that fails to give up.
+            sender_map = _map_run["future"].result(timeout=max(
+                0.0, _map_run["started"] + _map_run["budget"] + 2 - time.monotonic()))
+        except FuturesTimeoutError:
+            _map_run["future"].cancel()
+            log.warning("Sender map for %s exceeded its %gs budget", domain, _map_run["budget"])
+        except Exception:
+            log.debug("Sender map failed", exc_info=True)
     if _map_in_scope:
         # The step is counted in total_checks, so a skipped map (dropping
         # zone, no time left) still completes it.
