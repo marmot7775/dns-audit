@@ -5250,10 +5250,11 @@ function _initShareDropdown() {
                 removeDropdown();
             }
         };
-        setTimeout(() => {
-            document.addEventListener('click', closeDropdown);
-            document.addEventListener('keydown', closeOnEsc);
-        }, 0);
+        // Escape works from the moment the menu shows. It used to wait on a
+        // timer with the click listener, so a key pressed before the timer
+        // ran, on a busy or throttled page, left the menu open.
+        document.addEventListener('keydown', closeOnEsc);
+        setTimeout(() => document.addEventListener('click', closeDropdown), 0);
     };
 }
 
