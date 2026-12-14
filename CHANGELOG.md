@@ -10,6 +10,9 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
 ## [Unreleased]
 
 ### Changed
+- A result with nothing required to fix opens its list of checks, so a
+  domain that passes shows what it passed. The list still starts closed
+  when the plan has a fix in it.
 - The sender map starts when the DKIM check has its answer, beside the other
   checks, and no longer after the slowest of them. A full audit used to wait
   for the certificate log read and then add the map's seconds on top; two

@@ -1068,10 +1068,13 @@ function renderResults(data, selector = '') {
 
     // Doc 92: the card list is the technical layer, and says how many checks
     // it holds.
-    // The section starts closed on every audit, and its toggle says how many
-    // checks are behind it.
+    // The section starts closed when the plan has something to fix: the
+    // fixes come first. When the plan holds nothing but optional extras, the
+    // checks are the answer, so it starts open and the reader sees each one
+    // with its status. The toggle says how many checks are behind it.
     _techCheckCount = checks.length;
-    setTechOpen(false);
+    const planItems = (data.security_roadmap && data.security_roadmap.items) || [];
+    setTechOpen(checks.length > 0 && !planItems.some(i => !isOptionalPlanItem(i)));
 
     // -- Authentication Resilience --
     // No longer a panel of its own at the top of the page: it restated the
