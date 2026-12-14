@@ -125,11 +125,16 @@ def test_the_privacy_page_gives_the_sweep_timing_and_all_three_counts():
         "the privacy page states these numbers; change it in the same commit"
     text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", _read("static", "privacy.html")))
     assert "dropped once that window empties" not in text
+    assert "within two minutes of your last audit" not in text
     for phrase in ("There are three counts", "from the last 60 seconds", "from the last hour",
                    "Once a minute the server deletes every request time that has fallen outside its window",
                    "and every address with none left",
-                   "within two minutes of your last audit",
-                   "within an hour and a minute of your last use of either tool"):
+                   # Every page sends a visit note since 2026-12-14, so an
+                   # address is held for the notes' hour after any page view,
+                   # and "within two minutes of your last audit" stopped
+                   # being true.
+                   "within an hour and a minute of the last page you opened here "
+                   "or your last use of either tool"):
         assert phrase in text, phrase
 
 
