@@ -9,6 +9,14 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
 
 ## [Unreleased]
 
+### Added
+- Each page of the site sends one visit note when it opens: the page, from
+  the closed set of pages the site serves, and the host that linked the
+  visitor here. Until now a reader who ran no audit left no line, and an
+  outside referrer was never recorded, because an audit request's Referer is
+  always this site. The privacy page lists the note and the changed timing
+  for addresses held in memory.
+
 ### Fixed
 - Eight wrong verdicts found by testing live domains on 2026-11-28:
   - Subdomain probe: a name counts as existing only when it answers with

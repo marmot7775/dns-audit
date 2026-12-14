@@ -1768,7 +1768,20 @@ def _negative_lookup_probe() -> Optional[str]:
 # weekly report as an audit. A page may also send one visit note when it
 # opens, so a visitor who leaves without reading anything is still counted. A note carries counts and a result, never what
 # the visitor read: no report contents, no header text, and no domains.
-_USAGE_TOOLS = {"aprf-reader", "header-decoder"}
+_USAGE_TOOLS = {"aprf-reader", "header-decoder", "dns-audit"}
+# This site's own pages send a visit note and nothing else: an audit already
+# writes its own line. Until 2026-12-14 a visitor who read an article and ran
+# no audit left no line at all, and the host that linked a visitor here was
+# never recorded: an audit's own Referer is always this site.
+_VISIT_ONLY_TOOLS = {"dns-audit"}
+
+
+
+def _visit_pages() -> frozenset:
+    """The paths a dns-audit visit note may name: the public pages in
+    _SITE_PAGES, the list the sitemap is built from. A closed set, so a
+    mistyped or private URL on the 404 page is never written to the log."""
+    return frozenset(p["loc"].rstrip("/") or "/" for p in _SITE_PAGES)
 _USAGE_COUNTS = ("reports", "streams", "warnings")
 _HEADER_STATUSES = {"pass", "fail", "forwarded", "none", "error", "unknown"}
 # How a read of one or more report files ended. "none" means the files held no
@@ -1859,11 +1872,20 @@ def _usage_entry(note: dict) -> Optional[dict]:
         entry["ref"] = ref.lower()
     # A visit note: the page was opened. Sent once per page load, before any
     # use, so a visitor who reads nothing still shows. It carries nothing past
-    # the tool and the linking host; any other field is ignored.
+    # the tool and the linking host, plus the page for this site's own notes;
+    # any other field is ignored.
     if note.get("visit") is True:
         entry.pop("sample", None)
         entry["visit"] = True
+        if tool in _VISIT_ONLY_TOOLS:
+            page = note.get("page")
+            if isinstance(page, str) and page.startswith("/"):
+                page = page.rstrip("/") or "/"
+                if page in _visit_pages():
+                    entry["page"] = page
         return entry
+    if tool in _VISIT_ONLY_TOOLS:
+        return None
     if tool == "aprf-reader":
         for k in _USAGE_COUNTS:
             v = note.get(k)
@@ -1899,7 +1921,7 @@ def _usage_entry(note: dict) -> Optional[dict]:
 
 @app.post("/api/usage", tags=["System"], status_code=204)
 async def usage_note(request: Request):
-    """One note per use of a sister tool, written to the audit log.
+    """One note per use of a sister tool, or per page opened here, written to the audit log.
 
     Sent as text/plain so the tool pages need no CORS preflight; the body
     is JSON all the same. Answers 204, or 400 for a note that does not fit
