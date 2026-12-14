@@ -81,6 +81,12 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
   sentry-sdk stays on 2.x: 3.0 removes `sentry_sdk.scrubber`, which the
   privacy filter in server.py is built on, so that move needs its own
   change with tests/test_sentry_privacy.py reworked.
+- sendermap 0.1.16 (was 0.1.15, 2026-12-14). Who sends as you checks SPF
+  the way a receiver would before saying a mailbox provider in MX is missing
+  from it, so a record that lists the provider's ranges directly no longer
+  raises a false risk. A missing key at Google Workspace's default selector
+  is a warning, not "does not sign it", when other selectors exist, since an
+  admin can choose another selector name.
 - sendermap 0.1.15 (was 0.1.13). Who sends as you knows seven more
   services (SendCloud, Alibaba Cloud Direct Mail, Alibaba Mail, KnowBe4, Adobe
   Journey Optimizer, Vero and GreenArrow) and 23 more patterns, among them
