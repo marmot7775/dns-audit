@@ -20,7 +20,7 @@ DMARC = "v=DMARC1; p=reject; rua=mailto:d@broad.test"
 
 
 # The card body shows each engine issue by its plain_english line.
-CARD_LINE = "This IPv6 range is very broad"
+CARD_LINE = "a very broad range"
 
 
 def _spf_card(audit, spf):

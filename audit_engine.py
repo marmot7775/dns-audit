@@ -2896,9 +2896,9 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
                             _add_issue(
                                 "warning",
                                 f"Overly broad SPF range: ip4:{mech_value} (/{prefix} = {net.num_addresses:,} addresses)",
-                                f"This authorizes {net.num_addresses:,} IP addresses to send as your domain. "
+                                f"ip4:{mech_value} authorizes {net.num_addresses:,} IP addresses to send as your domain. "
                                 "Broad ranges weaken SPF by authorizing far more servers than intended.",
-                                "Narrow the range to only the IPs your mail servers actually use.",
+                                f"Narrow ip4:{mech_value} to only the addresses your mail servers actually use.",
                             )
                     else:
                         ipaddress.IPv4Address(mech_value)
@@ -2920,8 +2920,9 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
                             _add_issue(
                                 "warning",
                                 f"Overly broad SPF range: ip6:{mech_value} (/{prefix})",
-                                "This IPv6 range is very broad and authorizes a large number of addresses.",
-                                "Narrow the range to only the IPs your mail servers actually use.",
+                                f"ip6:{mech_value} is a /{prefix}, a very broad range that authorizes "
+                                "far more addresses than any set of mail servers uses.",
+                                f"Narrow ip6:{mech_value} to only the addresses your mail servers actually use.",
                             )
                     else:
                         ipaddress.IPv6Address(mech_value)
