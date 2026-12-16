@@ -10516,8 +10516,9 @@ def transform_ct(raw: Dict, domain: str) -> Dict:
             "type": "info",
             "text": (
                 f"This check read the first {total} certificates found at "
-                f"{_e(raw.get('source') or 'the log service')}, oldest first, and more "
-                "exist. Renewals are on the pages not read, so expiry was not judged."
+                f"{_e(raw.get('source') or 'the log service')}, oldest first, and stopped "
+                "before the end of the list. Newer certificates, renewals included, may "
+                "be on the pages not read, so the count is a floor and expiry was not judged."
             ),
         })
 
