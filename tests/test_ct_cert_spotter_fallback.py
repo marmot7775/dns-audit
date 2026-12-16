@@ -19,13 +19,13 @@ import result_transformer
 D = "doc44.test"
 
 SPOTTER = [
-    {"cert_sha256": "aa", "dns_names": [f"*.{D}", D],
+    {"id": "1", "cert_sha256": "aa", "dns_names": [f"*.{D}", D],
      "issuer": {"name": "C=US, O=Google Trust Services, CN=WE1"},
      "not_before": "2026-08-07T13:51:05Z", "not_after": "2099-11-05T14:49:30Z"},
-    {"cert_sha256": "aa", "dns_names": [f"*.{D}", D],
+    {"id": "2", "cert_sha256": "aa", "dns_names": [f"*.{D}", D],
      "issuer": {"name": "C=US, O=Google Trust Services, CN=WE1"},
      "not_before": "2026-08-07T13:51:05Z", "not_after": "2099-11-05T14:49:30Z"},
-    {"cert_sha256": "bb", "dns_names": [f"mail.{D}"],
+    {"id": "3", "cert_sha256": "bb", "dns_names": [f"mail.{D}"],
      "issuer": {"name": "C=US, O=Let's Encrypt, CN=R11"},
      "not_before": "2026-09-01T00:00:00Z", "not_after": "2099-12-01T00:00:00Z"},
 ]
@@ -56,6 +56,8 @@ def _no_cache():
 
 
 def _get(crt, spotter):
+    spotter_calls = []
+
     def get(url, *a, **kw):
         if "crt.sh" in url:
             if isinstance(crt, Exception):
@@ -64,6 +66,10 @@ def _get(crt, spotter):
         if "certspotter" in url:
             if isinstance(spotter, Exception):
                 raise spotter
+            spotter_calls.append(url)
+            # The page after the last one is empty: Cert Spotter's end of list.
+            if len(spotter_calls) > 1:
+                return _Resp(200, [])
             return spotter
         raise requests.exceptions.ConnectionError("no network")
     return get
@@ -79,6 +85,7 @@ def test_a_crt_sh_timeout_falls_back_to_cert_spotter():
     assert raw["source"] == "Cert Spotter"
     # Two rows for one certificate count once.
     assert raw["total_certs"] == 2
+    assert raw["partial"] is False
     card = result_transformer.transform_ct(raw, D)
     assert card["status"] == "pass"
     assert "Source: Cert Spotter." in card["explanation"]
@@ -124,11 +131,11 @@ def test_a_double_timeout_is_still_a_timeout():
     assert raw["unavailable_reason"] == "timeout"
 
 
-# Issue 274: Cert Spotter pages oldest first with an `after` cursor.
-class _Paged(_Resp):
-    def __init__(self, payload, next_page):
-        super().__init__(200, payload)
-        self.links = {"next": {"url": "https://api.certspotter.com/next"}} if next_page else {}
+# Issue 274: Cert Spotter pages oldest first with an `after` cursor, and the
+# only end of the list it documents is an empty page (no Link header, no
+# count). A page with rows means another has to be asked for.
+def _paged(payload):
+    return _Resp(200, payload)
 
 
 def _page(first_id, n):
@@ -148,32 +155,58 @@ def _paged_get(pages):
     return get, calls
 
 
-def test_cert_spotter_follows_pages_with_the_after_cursor():
-    get, calls = _paged_get([_Paged(_page(1, 2), True), _Paged(_page(3, 2), False)])
+def _paged_raw(pages):
+    get, calls = _paged_get(pages)
     with patch("http_tls.get", get):
-        raw = audit_engine._raw_check_ct_uncached(D, {})
+        return audit_engine._raw_check_ct_uncached(D, {}), calls
+
+
+def test_cert_spotter_follows_pages_with_the_after_cursor_to_the_empty_page():
+    raw, calls = _paged_raw([_paged(_page(1, 2)), _paged(_page(3, 2)), _paged([])])
     assert raw["total_certs"] == 4
-    assert calls == [{}, {"after": "2"}]
+    assert calls == [{}, {"after": "2"}, {"after": "4"}]
     assert raw["partial"] is False
 
 
-def test_cert_spotter_stops_at_three_pages_and_says_so():
-    get, calls = _paged_get([_Paged(_page(1, 2), True), _Paged(_page(3, 2), True),
-                             _Paged(_page(5, 2), True), _Paged(_page(7, 2), False)])
-    with patch("http_tls.get", get):
-        raw = audit_engine._raw_check_ct_uncached(D, {})
+def test_one_page_then_an_empty_page_is_the_whole_list():
+    raw, calls = _paged_raw([_paged(_page(1, 2)), _paged([])])
+    assert len(calls) == 2
+    assert raw["total_certs"] == 2
+    assert raw["partial"] is False
+
+
+def test_a_page_with_rows_is_never_taken_as_the_last_one():
+    # A response object with no Link header used to end the reads after
+    # page one and report that page as the whole inventory.
+    raw, calls = _paged_raw([_paged(_page(1, 2)), _paged(_page(3, 2)),
+                             _paged(_page(5, 2)), _paged([])])
     assert len(calls) == 3
     assert raw["total_certs"] == 6
     assert raw["partial"] is True
     card = result_transformer.transform_ct(raw, D)
-    assert any("first 6 certificates found" in d["text"] for d in card["details"])
+    note = next(d["text"] for d in card["details"] if "first 6 certificates found" in d["text"])
+    assert "stopped before the end of the list" in note
+    assert "expiry was not judged" in note
     assert card["pill_label"].endswith("+ certs")
 
 
+def test_an_empty_first_page_is_no_certificates():
+    raw, calls = _paged_raw([_paged([])])
+    assert len(calls) == 1
+    assert raw["total_certs"] == 0
+    assert raw["partial"] is False
+
+
+def test_the_budget_running_out_marks_the_list_partial():
+    clock = iter([0.0, 0.0, audit_engine.CT_SPOTTER_BUDGET_S + 1])
+    with patch("audit_engine.time.monotonic", lambda: next(clock, 999.0)):
+        raw, calls = _paged_raw([_paged(_page(1, 2)), _paged([])])
+    assert len(calls) == 1
+    assert raw["partial"] is True
+
+
 def test_a_failed_later_page_keeps_the_first_and_marks_partial():
-    get, calls = _paged_get([_Paged(_page(1, 2), True), _Resp(429, {})])
-    with patch("http_tls.get", get):
-        raw = audit_engine._raw_check_ct_uncached(D, {})
+    raw, calls = _paged_raw([_paged(_page(1, 2)), _Resp(429, {})])
     assert raw["total_certs"] == 2
     assert raw["partial"] is True
     assert raw["source"] == "Cert Spotter"

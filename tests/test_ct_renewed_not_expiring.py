@@ -126,14 +126,9 @@ def test_issue_text_names_the_window(monkeypatch):
     assert "1 active certificate expires" in text
 
 
-class _PagedResponse(_FakeResponse):
-    """A Cert Spotter answer with a next page still to fetch."""
-
-    links = {"next": {"url": "https://api.certspotter.com/v1/issuances?after=1"}}
-
-
-def _cert_spotter_row(names, not_before, not_after):
+def _cert_spotter_row(names, not_before, not_after, row_id="1"):
     return {
+        "id": row_id,
         "cert_sha256": "ab" * 32,
         "dns_names": names,
         "issuer": {"name": "C=US, O=Let's Encrypt, CN=R3"},
@@ -142,21 +137,26 @@ def _cert_spotter_row(names, not_before, not_after):
     }
 
 
-def _run_cert_spotter(response, monkeypatch):
+def _run_cert_spotter(pages, monkeypatch):
+    """Cert Spotter answers with each page in turn; an empty page ends the
+    list, as its docs say. Past the given pages it keeps sending the last."""
     import requests
+    calls = []
 
     def fake_get(url, *a, **k):
         if "crt.sh" in url:
             raise requests.exceptions.Timeout()
-        return response
+        calls.append(url)
+        return _FakeResponse(pages[min(len(calls), len(pages)) - 1])
 
     monkeypatch.setattr("http_tls.get", fake_get)
     return audit_engine._raw_check_ct_uncached("example.com", {})
 
 
 def test_partial_cert_spotter_page_makes_no_expiry_claim(monkeypatch):
+    # Every page has rows, so the reads stop at the page cap, not at the end.
     rows = [_cert_spotter_row(["old.example.com"], *OLD)]
-    result = _run_cert_spotter(_PagedResponse(rows), monkeypatch)
+    result = _run_cert_spotter([rows], monkeypatch)
     assert result["source"] == "Cert Spotter"
     assert result["partial"] is True
     assert result["active_certs"] == 1
@@ -166,7 +166,7 @@ def test_partial_cert_spotter_page_makes_no_expiry_claim(monkeypatch):
 
 def test_complete_cert_spotter_answer_still_judges_expiry(monkeypatch):
     rows = [_cert_spotter_row(["old.example.com"], *OLD)]
-    result = _run_cert_spotter(_FakeResponse(rows), monkeypatch)
+    result = _run_cert_spotter([rows, []], monkeypatch)
     assert result["partial"] is False
     assert _expiring(result) == ["old.example.com"]
 

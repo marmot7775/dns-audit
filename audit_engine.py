@@ -3155,8 +3155,11 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
     # domain exactly as a top-level +all does, whatever the record ends in.
     # The top-level +all is reported above.
     _tree = spf_recursive_result.get("tree") or {}
+    # Only a pass-qualified include can open the domain (section 5.2), so a
+    # -include:, ~include: or ?include: of the same target must not replace it.
     _root_terms = {(m.get("type"), (m.get("value") or "").lower()): m.get("raw")
-                   for m in _tree.get("mechanisms", [])}
+                   for m in _tree.get("mechanisms", [])
+                   if (m.get("raw") or "")[:1] not in ("-", "~", "?")}
 
     def _via(path):
         """The term in the audited record that leads to path's record."""
@@ -3168,15 +3171,60 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
 
     open_terms: List[Dict[str, Any]] = []
     wide_terms: List[Dict[str, Any]] = []
+    # A term reached only past the 10-lookup limit opens nothing at a
+    # receiver that enforces the limit: it returns permerror first (section
+    # 4.6.4). It is reported on its own, not as an opening.
+    unreached_open: List[Dict[str, Any]] = []
     for _hit in open_authorizations(_tree):
         _nested = len(_hit["path"]) > 1
         if not _nested and _hit["term"].lstrip("+").lower() == "all":
             continue
         _entry = dict(_hit, via=_via(_hit["path"]))
+        if _hit["breadth"] == "all" and (_hit.get("lookups") or 0) > 10:
+            unreached_open.append(_entry)
+            continue
         (open_terms if _hit["breadth"] == "all" else wide_terms).append(_entry)
     result["open_terms"] = open_terms
     result["wide_terms"] = wide_terms
+    result["open_terms_past_limit"] = unreached_open
+    if open_terms:
+        # Lookups are counted as evaluation goes (section 4.6.4), so a term
+        # listed here is reached before any PermError: the lookup finding
+        # must not say SPF fails for every message.
+        _first = open_terms[0].get("via") or open_terms[0]["term"]
+        for _i in result["issues"]:
+            if str(_i.get("issue", "")).startswith("SPF exceeds 10-lookup limit"):
+                _i["plain_english"] = _i["plain_english"].replace(
+                    "for any message from this domain.",
+                    f"for a sender the record has not matched within 10 lookups. "
+                    f"{_first} comes before that point, so it still passes every "
+                    "sender that reaches it.")
     for _o in open_terms:
+        if _o["via"]:
+            _where = (f"{_o['via']} reaches {_o['term']} in the SPF record at "
+                      f"{_o['domain']}")
+            _fix = (f"Remove {_o['via']}, or have whoever runs {_o['domain']} replace "
+                    f"{_o['term']} with the servers that really send for you.")
+        else:
+            _where = f"{_o['term']} in this record"
+            _fix = f"Replace {_o['term']} with the addresses your mail servers actually use."
+        # A -, ~ or ? term evaluated first keeps the senders it matches out
+        # of this pass (section 4.6.2: the first match decides).
+        _matches = ("matches every sending address that an earlier -, ~ or ? term "
+                    "has not already matched. SPF passes for any other server"
+                    if _o.get("narrowed") else
+                    "matches every sending address. SPF passes for any server")
+        _add_issue(
+            "error",
+            f"SPF authorizes every server through {_o['via'] or _o['term']}",
+            f"{_where}, which {_matches} on the internet, so a forger passes SPF, "
+            "and DMARC, as you. The all at the end of your record is never reached "
+            "for those senders.",
+            _fix,
+            business_risk_key="SPF_PLUS_ALL",
+        )
+    _before_unreached = len(result["issues"])
+    for _o in unreached_open:
         if _o["via"]:
             _where = (f"{_o['via']} reaches {_o['term']} in the SPF record at "
                       f"{_o['domain']}")
@@ -3187,13 +3235,20 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
             _fix = f"Replace {_o['term']} with the addresses your mail servers actually use."
         _add_issue(
             "error",
-            f"SPF authorizes every server through {_o['via'] or _o['term']}",
-            f"{_where}, which matches every sending address. SPF passes for any "
-            "server on the internet, so a forger passes SPF, and DMARC, as you. "
-            "The all at the end of your record is never reached for those senders.",
+            f"SPF would authorize every server through {_o['via'] or _o['term']}",
+            f"{_where}, which matches every sending address. Reaching it takes "
+            f"{_o['lookups']} DNS lookups, past the 10-lookup limit, so a receiver that "
+            "enforces the limit returns PermError first (RFC 7208 section 4.6.4) and SPF "
+            "does not pass. A receiver that does not enforce the limit passes every "
+            "sender through it, and so will every receiver once the record is back "
+            "under the limit.",
             _fix,
-            business_risk_key="SPF_PLUS_ALL",
         )
+    # Its fix leads the card: the lookup fix alone ("reduce lookups") would
+    # bring this term back under the limit and open the domain.
+    _moved = result["issues"][_before_unreached:]
+    del result["issues"][_before_unreached:]
+    result["issues"][0:0] = _moved
     for _w in wide_terms:
         # Top-level ip4 and ip6 ranges already carry the broad-range warning.
         if not _w["via"] and _w["term"].lstrip("+").lower().startswith(("ip4:", "ip6:")):
@@ -3877,6 +3932,9 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
         # iodef values that are not a URL. Neither is listed as configured.
         "invalid_issuers": [],
         "invalid_iodef": [],
+        # Tags published with the critical flag that this check does not
+        # know. A CA that does not understand one must not issue (4.1).
+        "unknown_critical_tags": [],
         "caa_source": None,
         "inherited": False,
         "issues": [],
@@ -4008,6 +4066,7 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
             # Check for unknown critical flags
             if flags & 0x80:  # Issuer Critical flag
                 if tag_l not in ("issue", "issuewild", "iodef"):
+                    result["unknown_critical_tags"].append(tag)
                     _add_issue(
                         "warning",
                         f"Unknown critical CAA tag: {tag}",
@@ -4037,7 +4096,27 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
         # issue for the name itself. issuewild governs wildcards only, and
         # iodef restricts nothing, so a set without issue is not a
         # restriction on the bare domain, however many records it holds.
-        if not result["has_issue"]:
+        # An unknown tag with the critical flag still bars every CA that does
+        # not understand it (section 4.1), so "any CA may issue" would be
+        # false for that set.
+        _crit = result["unknown_critical_tags"]
+        if not result["has_issue"] and _crit:
+            _names = ", ".join(_crit)
+            _one = len(_crit) == 1
+            _limit = (f"The critical {_names} {'record' if _one else 'records'} still "
+                      "limit" + ("s" if _one else "") + " issuance: a Certificate Authority "
+                      f"that does not understand {'that tag' if _one else 'those tags'} "
+                      "must refuse to issue (RFC 8659 section 4.1), and one that does is "
+                      f"bound only by what {'the tag means' if _one else 'the tags mean'}.")
+            if result["has_issuewild"]:
+                _what = ("Only wildcard certificates are restricted by issuewild. No issue "
+                         "property is published, so no Certificate Authority is named for "
+                         "the domain itself or any name below it that is not a wildcard. "
+                         + _limit)
+            else:
+                _what = ("No issue property is published, so no Certificate Authority is "
+                         "named for the domain. " + _limit)
+        elif not result["has_issue"]:
             if result["has_issuewild"]:
                 _what = ("Only wildcard certificates are restricted. No issue property is "
                          "published, so any Certificate Authority may issue a certificate "
@@ -4046,6 +4125,7 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
                 _what = ("No issuer is named, so any Certificate Authority may issue for the "
                          "domain. An iodef record only says where to report violations; it "
                          "restricts nothing.")
+        if not result["has_issue"]:
             _add_issue(
                 "warning",
                 "CAA names no issuer (no issue property)",
@@ -5082,10 +5162,12 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
         field names, or None when it does not answer (429 included).
 
         Cert Spotter pages its answer, oldest issuance first, and wants an
-        `after` cursor (the last id seen) for each later page. Up to
-        CT_SPOTTER_MAX_PAGES pages are read inside CT_SPOTTER_BUDGET_S. When
-        more pages remain the list is marked partial, so the card says how
-        many certificates were checked instead of reporting a full inventory.
+        `after` cursor (the last id seen) for each later page; an empty page
+        is the end of the list (sslmate.com/help/reference/ct_search_api_v1).
+        Up to CT_SPOTTER_MAX_PAGES pages are read inside CT_SPOTTER_BUDGET_S.
+        When the reads stop before an empty page the list is marked partial,
+        so the card says how many certificates were checked instead of
+        reporting a full inventory.
         On failure `spotter_failure` records why: "timeout" or "request_error".
         """
         nonlocal spotter_failure
@@ -5130,16 +5212,16 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
                 spotter_failure = None
                 result["partial"] = True
                 break
+            # The only end of the list Cert Spotter documents is an empty
+            # page. Its docs name no Link header or count, so a page with rows
+            # means more may follow and the next one has to be asked for.
+            if not chunk:
+                break
             rows.extend(chunk)
-            has_next = bool((getattr(r, "links", None) or {}).get("next"))
-            after = chunk[-1].get("id") if chunk and isinstance(chunk[-1], dict) else None
-            if not has_next:
-                break
-            if not after:
+            after = chunk[-1].get("id") if isinstance(chunk[-1], dict) else None
+            if not after or page == CT_SPOTTER_MAX_PAGES - 1:
                 result["partial"] = True
                 break
-            if page == CT_SPOTTER_MAX_PAGES - 1:
-                result["partial"] = True
         out = []
         for row in rows:
             names = row.get("dns_names") or []

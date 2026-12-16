@@ -1044,8 +1044,9 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
         # receivers ignore the record (#350, #362).
         spoof_label, spoof_color = "None", "red"
         _spoof_detail_override = "The DMARC record has an error, so its policy may not apply"
-    elif not dmarc_unassessed and _spf_open:
-        # The policy is never applied to forged mail that passes SPF.
+    elif not dmarc_unassessed and attack_surface and _spf_open:
+        # The policy is never applied to forged mail that passes SPF. With no
+        # DMARC record there is no policy to bypass, so the tile keeps "None".
         spoof_label, spoof_color = "Bypassed", "red"
         _spoof_detail_override = "SPF authorizes every server, so forged mail passes DMARC"
     elif not dmarc_unassessed and _testing_flag and spoof_label in ("Full", "Strong"):
@@ -3726,6 +3727,29 @@ def _pct_below_100(value: Optional[str]) -> bool:
         return False
 
 
+def _rfc7489_action(policy: str, pct: Any) -> str:
+    """What receivers on RFC 7489 do with failing mail under policy and pct.
+
+    They ignore t. Section 6.6.4: the fraction pct leaves out of reject is
+    quarantined, and the fraction it leaves out of quarantine gets local
+    filtering only."""
+    try:
+        pct = 100 if pct is None else int(pct)
+    except (TypeError, ValueError):
+        pct = 100
+    if policy == "reject":
+        if pct >= 100:
+            return "reject them"
+        if pct <= 0:
+            return "quarantine all of them (RFC 7489 section 6.6.4)"
+        return f"reject {pct}% of them and quarantine the rest (RFC 7489 section 6.6.4)"
+    if pct >= 100:
+        return "quarantine them"
+    if pct <= 0:
+        return "take no action on them"
+    return f"quarantine {pct}% of them and leave the rest to local filtering"
+
+
 _REPORT_URI_NO_MAILTO = ("rua address missing 'mailto:'", "ruf address missing 'mailto:'")
 
 
@@ -4052,6 +4076,10 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
         if status == "pass" and inherited_policy in ("reject", "quarantine") and (
                 _parent.get("t") == "y" or _pct_below_100(_parent.get("pct"))):
             status = "warn"
+        if inherited_policy in ("reject", "quarantine") and _parent.get("t") == "y":
+            verdict = (f"Inherited: {inherited_policy} with t=y (from {inherited_source}, "
+                       + ("RFC 9989 receivers quarantine instead)" if inherited_policy == "reject"
+                          else "RFC 9989 receivers take no action)"))
         pill_label = "Inherited"
     elif not record:
         verdict = "No DMARC policy published"
@@ -4164,12 +4192,17 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
     # verdict said "failures are rejected" beside the warning row saying
     # receivers treat the record as quarantine. RFC 7489 receivers ignore t,
     # so the published policy still applies there.
+    # RFC 9989 receivers ignore pct, so t=y decides what they do whatever pct
+    # says; pct only changes what RFC 7489 receivers do, which the
+    # explanation and the pct row state.
     _testing = (bool(record) and not inherited and raw.get("t") == "y"
-                and policy in ("reject", "quarantine") and not _pct_below_100(raw.get("pct")))
+                and policy in ("reject", "quarantine"))
+    _pct_low = raw.get("pct") is not None and _pct_below_100(str(raw.get("pct")))
     if _testing:
-        verdict = ("p=reject with t=y (RFC 9989 receivers quarantine instead)"
+        _with = f"with pct={raw.get('pct')} and t=y" if _pct_low else "with t=y"
+        verdict = (f"p=reject {_with} (RFC 9989 receivers quarantine instead)"
                    if policy == "reject"
-                   else "p=quarantine with t=y (RFC 9989 receivers take no action)")
+                   else f"p=quarantine {_with} (RFC 9989 receivers take no action)")
 
     # Fail only on what invalidates the record: a fatal syntax problem or an
     # engine error. What receivers ignore under RFC 9989 section 4.8 (unknown
@@ -4237,13 +4270,30 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
         _best_practice = (
             ""
         )
+        # t=y at the parent applies here too (RFC 9989 section 4.7).
+        _parent_tags = _inherited_record_tags(raw.get("inherited_record"))
+        _inherited_testing = (inherited_policy in ("reject", "quarantine")
+                              and _parent_tags.get("t") == "y")
+        _inherited_testing_sentence = (
+            "That record sets t=y, so receivers on RFC 9989 "
+            + ("quarantine messages that fail both SPF and DKIM alignment instead of "
+               "rejecting them" if inherited_policy == "reject"
+               else "take no action on messages that fail authentication")
+            + " (<a href=\"https://datatracker.ietf.org/doc/html/rfc9989#section-4.7\" "
+            "target=\"_blank\" rel=\"noopener\">RFC 9989 section 4.7</a>). Receivers still "
+            "on RFC 7489 ignore t"
+            + (f" but apply pct={_parent_tags.get('pct')} to those messages: they "
+               if _pct_below_100(_parent_tags.get("pct")) else " and ")
+            + f"{_rfc7489_action(inherited_policy, _parent_tags.get('pct'))}."
+        ) if _inherited_testing else ""
         if inherited_policy == "reject":
             explanation = (
                 f"This subdomain has no DMARC record at "
                 f"<strong>_dmarc.{_e(raw.get('domain', ''))}</strong>, but inherits "
                 f"<strong>p=reject</strong> from the organizational domain "
                 f"<strong>{_e(inherited_source)}</strong> via the {tag_label} tag. "
-                f"Messages that fail both SPF and DKIM alignment will be rejected."
+                + (_inherited_testing_sentence if _inherited_testing else
+                   "Messages that fail both SPF and DKIM alignment will be rejected.")
                 + _method_note + _best_practice
             )
         elif inherited_policy == "quarantine":
@@ -4252,7 +4302,8 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
                 f"<strong>_dmarc.{_e(raw.get('domain', ''))}</strong>, but inherits "
                 f"<strong>p=quarantine</strong> from the organizational domain "
                 f"<strong>{_e(inherited_source)}</strong> via the {tag_label} tag. "
-                f"Messages that fail authentication will be routed to the spam folder."
+                + (_inherited_testing_sentence if _inherited_testing else
+                   "Messages that fail authentication will be routed to the spam folder.")
                 + _method_note + _best_practice
             )
         elif inherited_policy == "none":
@@ -4312,8 +4363,13 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
             "<a href=\"https://datatracker.ietf.org/doc/html/rfc9989#section-4.7\" "
             "target=\"_blank\" rel=\"noopener\">RFC 9989 section 4.7</a> asks receivers to "
             f"apply one level below the published policy, so receivers on RFC 9989 treat this "
-            f"record as {_lower}. Receivers still on RFC 7489 ignore t and apply "
-            f"p={_e(str(policy))}. Remove t=y once your reports show no legitimate failures."
+            f"record as {_lower}"
+            + (", and they ignore pct" if _pct_low else "")
+            + ". Receivers still on RFC 7489 ignore t"
+            + (f" but apply pct={raw.get('pct')} to messages that fail: they "
+               f"{_rfc7489_action(policy, raw.get('pct'))}."
+               if _pct_low else f" and apply p={_e(str(policy))}.")
+            + " Remove t=y once your reports show no legitimate failures."
         )
 
     # Reporting note
@@ -4451,7 +4507,8 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
                 _pct_text = (
                     f"pct={pct}: RFC 7489 receivers reject the selected fraction and "
                     "quarantine the rest (RFC 7489 section 6.6.4); RFC 9989 receivers "
-                    "ignore pct and reject all of them."
+                    + ("ignore pct and, because t=y is set, quarantine all of them."
+                       if raw.get("t") == "y" else "ignore pct and reject all of them.")
                 )
             else:
                 _seven = (
@@ -4461,8 +4518,11 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
                 )
                 _pct_text = (
                     f"pct={pct}: RFC 7489 receivers {_seven}. RFC 9989 receivers "
-                    "ignore pct and quarantine all of them, because pct is removed "
-                    "in RFC 9989."
+                    + ("ignore pct, because pct is removed in RFC 9989, and take no "
+                       "action on any of them, because t=y is set."
+                       if raw.get("t") == "y" else
+                       "ignore pct and quarantine all of them, because pct is removed "
+                       "in RFC 9989.")
                 )
             details.append({"type": "warning", "text": _pct_text + " " + ARTICLE_DMARCBIS,
                             "tag": "pct", "html": True})
@@ -4909,7 +4969,7 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
             # attacker lands in spam rather than the inbox, and the old
             # "{100-pct}% chance their spoofed message" gets no treatment
             # overstated the exposure it was describing.
-            "detail": f"pct={pct} means RFC 7489 receivers apply p=reject to {pct}% of messages that fail authentication and quarantine the rest (RFC 7489 section 6.6.4), so roughly {100 - pct}% of spoofed mail reaches the spam folder instead of being rejected outright. RFC 9989 receivers ignore pct and reject all of it.",
+            "detail": f"pct={pct} means RFC 7489 receivers apply p=reject to {pct}% of messages that fail authentication and quarantine the rest (RFC 7489 section 6.6.4), so roughly {100 - pct}% of spoofed mail reaches the spam folder instead of being rejected outright. RFC 9989 receivers ignore pct" + ("." if _testing else " and reject all of it."),
         }
     elif policy == "reject" and pct <= 0:
         # Every receiver population acts on every failing message here: RFC 7489
@@ -4922,7 +4982,7 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
             "status": "partial",
             "color": "amber",
             "summary": "pct=0 degrades reject to quarantine on RFC 7489 receivers.",
-            "detail": f"pct=0 means RFC 7489 receivers apply p=reject to none of the failing mail and treat all of it as p=quarantine instead (RFC 7489 section 6.6.4), so spoofed mail sent as user@{domain} reaches the spam folder rather than being rejected. RFC 9989 receivers ignore pct and reject all of it. Removing pct closes the gap.",
+            "detail": f"pct=0 means RFC 7489 receivers apply p=reject to none of the failing mail and treat all of it as p=quarantine instead (RFC 7489 section 6.6.4), so spoofed mail sent as user@{domain} reaches the spam folder rather than being rejected. RFC 9989 receivers ignore pct" + ("." if _testing else " and reject all of it. Removing pct closes the gap."),
         }
     elif policy == "quarantine" and pct >= 100:
         v1 = {
@@ -6754,6 +6814,13 @@ def transform_spf(raw: Dict, has_mx: bool = True) -> Dict:
     # with a top-level +all, whatever its record ends in.
     _open_terms = raw.get("open_terms") or []
     _opened_by = (_open_terms[0].get("via") or _open_terms[0].get("term")) if _open_terms else None
+    # The engine lists only terms a receiver reaches within 10 lookups, so
+    # with a long record the opening term still passes a forger before any
+    # PermError (RFC 7208 section 4.6.4 counts lookups as evaluation goes).
+    _permerror_scope = (
+        f"a sender the record has not matched within 10 lookups. {_opened_by} "
+        "comes before that point, so it still passes every sender that reaches it"
+        if _open_terms else "any message from this domain")
 
     # Verdict
     if null_spf:
@@ -6858,7 +6925,10 @@ def transform_spf(raw: Dict, has_mx: bool = True) -> Dict:
         if _open_terms and all_mech != "+all":
             explanation = (
                 f"<strong>{_e(_opened_by or "")}</strong> authorizes every server on the internet "
-                f"before the record reaches its end, so SPF passes for anyone and the closing "
+                f"before the record reaches its end, so SPF passes for "
+                + ("every sender an earlier -, ~ or ? term has not already matched"
+                   if _open_terms[0].get("narrowed") else "anyone")
+                + f" and the closing "
                 f"<strong>{_e(all_mech or 'all')}</strong> is never reached for them. A forger "
                 "passes SPF with your domain aligned, which passes DMARC too. "
                 "<a href=\"https://datatracker.ietf.org/doc/html/rfc7208#section-5.2\" "
@@ -6874,7 +6944,7 @@ def transform_spf(raw: Dict, has_mx: bool = True) -> Dict:
                 f"(<a href=\"https://datatracker.ietf.org/doc/html/rfc7208#section-4.6.4\" target=\"_blank\" rel=\"noopener\">RFC 7208 section 4.6.4</a>). "
                 f"Receivers must return PermError once the limit is exceeded. "
                 f"A PermError is not a pass, so SPF cannot "
-                f"satisfy DMARC alignment for any message from this domain. Audit your "
+                f"satisfy DMARC alignment for {_permerror_scope}. Audit your "
                 f"includes and remove services you no longer use. "
                 + ARTICLE_SPF_LOOKUPS
             )
@@ -6927,7 +6997,7 @@ def transform_spf(raw: Dict, has_mx: bool = True) -> Dict:
         elif _band == "near":
             details.append({"type": "warning", "text": f"{lookups} DNS lookups ({'at' if lookups == 10 else 'near'} the 10-lookup limit)"})
         else:
-            details.append({"type": "error", "text": f"{lookups} DNS lookups. Past 10 lookups, receivers must return PermError (RFC 7208 section 4.6.4). PermError is not a pass, so SPF cannot satisfy DMARC for any message from this domain."})
+            details.append({"type": "error", "text": f"{lookups} DNS lookups. Past 10 lookups, receivers must return PermError (RFC 7208 section 4.6.4). PermError is not a pass, so SPF cannot satisfy DMARC for {_permerror_scope}."})
 
         all_mech = raw.get("all_mechanism") or ""
         if _open_terms and all_mech != "+all":
@@ -8649,8 +8719,10 @@ def transform_mx(raw: Dict) -> Dict:
     # mx_check reports it and leaves it out of the per-host rows.
     _null_misconfigured = bool(raw.get("null_mx_misconfigured"))
     _real_hosts = len(raw.get("mx_details", []))
+    _null_count = raw.get("null_mx_count") or 1
     if _null_misconfigured:
         verdict = ("Null MX published next to other MX records" if _real_hosts
+                   else "More than one null MX record published" if _null_count > 1
                    else "Null MX published with the wrong preference")
         explanation = (
             "A null MX record (<strong>.</strong>, "
@@ -8659,6 +8731,8 @@ def transform_mx(raw: Dict) -> Dict:
             "be the only MX record and use preference 0. "
             + ("This domain publishes it beside other MX records, so senders get two "
                "contradicting answers." if _real_hosts
+               else f"This domain publishes {_null_count} null MX records, so none of them "
+                    "is a valid null MX." if _null_count > 1
                else "This one uses another preference, so it is not a valid null MX.")
         )
 
@@ -10442,8 +10516,9 @@ def transform_ct(raw: Dict, domain: str) -> Dict:
             "type": "info",
             "text": (
                 f"This check read the first {total} certificates found at "
-                f"{_e(raw.get('source') or 'the log service')}, oldest first, and more "
-                "exist. Renewals are on the pages not read, so expiry was not judged."
+                f"{_e(raw.get('source') or 'the log service')}, oldest first, and stopped "
+                "before the end of the list. Newer certificates, renewals included, may "
+                "be on the pages not read, so the count is a floor and expiry was not judged."
             ),
         })
 
