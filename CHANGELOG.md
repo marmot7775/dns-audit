@@ -9,6 +9,14 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
 
 ## [Unreleased]
 
+### Fixed
+- The Cert Spotter fallback now reads later pages until Cert Spotter sends
+  an empty one, the only end of list its docs name. It used to wait for a
+  Link header Cert Spotter does not document, so it stopped after the first
+  page and presented the oldest certificates as the whole inventory. When
+  the page cap or time budget runs out first, the card says the list was
+  cut short and makes no expiry claim.
+
 ### Changed
 - A result with nothing required to fix opens its list of checks, so a
   domain that passes shows what it passed. The list still starts closed

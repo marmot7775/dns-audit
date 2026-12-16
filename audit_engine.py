@@ -5082,10 +5082,12 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
         field names, or None when it does not answer (429 included).
 
         Cert Spotter pages its answer, oldest issuance first, and wants an
-        `after` cursor (the last id seen) for each later page. Up to
-        CT_SPOTTER_MAX_PAGES pages are read inside CT_SPOTTER_BUDGET_S. When
-        more pages remain the list is marked partial, so the card says how
-        many certificates were checked instead of reporting a full inventory.
+        `after` cursor (the last id seen) for each later page; an empty page
+        is the end of the list (sslmate.com/help/reference/ct_search_api_v1).
+        Up to CT_SPOTTER_MAX_PAGES pages are read inside CT_SPOTTER_BUDGET_S.
+        When the reads stop before an empty page the list is marked partial,
+        so the card says how many certificates were checked instead of
+        reporting a full inventory.
         On failure `spotter_failure` records why: "timeout" or "request_error".
         """
         nonlocal spotter_failure
@@ -5130,16 +5132,16 @@ def _raw_check_ct_uncached(domain: str, raw_results: Dict[str, Any]) -> Dict[str
                 spotter_failure = None
                 result["partial"] = True
                 break
+            # The only end of the list Cert Spotter documents is an empty
+            # page. Its docs name no Link header or count, so a page with rows
+            # means more may follow and the next one has to be asked for.
+            if not chunk:
+                break
             rows.extend(chunk)
-            has_next = bool((getattr(r, "links", None) or {}).get("next"))
-            after = chunk[-1].get("id") if chunk and isinstance(chunk[-1], dict) else None
-            if not has_next:
-                break
-            if not after:
+            after = chunk[-1].get("id") if isinstance(chunk[-1], dict) else None
+            if not after or page == CT_SPOTTER_MAX_PAGES - 1:
                 result["partial"] = True
                 break
-            if page == CT_SPOTTER_MAX_PAGES - 1:
-                result["partial"] = True
         out = []
         for row in rows:
             names = row.get("dns_names") or []
