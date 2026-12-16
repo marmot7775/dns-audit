@@ -1815,6 +1815,11 @@ _HEADER_STATUSES = {"pass", "fail", "forwarded", "none", "error", "unknown"}
 # report; "error" means the read threw. Both used to send no note at all, so a
 # failure looked exactly like a page nobody opened.
 _APRF_STATUSES = {"ok", "partial", "none", "error"}
+# How a press of the reader's Check your record button ended: the record is in
+# order, in order with something to look at, one a provider must ignore, not
+# found, or the lookup did not finish. The same words an audit line uses for
+# its aprf field, plus "look". The domain that was typed is never sent.
+_APRF_CHECK_STATUSES = {"published", "look", "ignored", "none", "unavailable"}
 # Why a file was not read, as a closed set of codes. The reader's own reason
 # strings name the file and can quote the parse error; neither is sent here.
 # "parse_failed" is the fall-through, and the one code that can mean a bug in
@@ -1913,6 +1918,16 @@ def _usage_entry(note: dict) -> Optional[dict]:
         return entry
     if tool in _VISIT_ONLY_TOOLS:
         return None
+    if tool == "aprf-reader" and note.get("check") is True:
+        # A record check: one word for how it ended, and nothing a read note
+        # carries. The page looked nothing up for a built-in sample.
+        status = note.get("status")
+        if not isinstance(status, str) or status not in _APRF_CHECK_STATUSES:
+            return None
+        entry.pop("sample", None)
+        entry["check"] = True
+        entry["status"] = status
+        return entry
     if tool == "aprf-reader":
         for k in _USAGE_COUNTS:
             v = note.get(k)
