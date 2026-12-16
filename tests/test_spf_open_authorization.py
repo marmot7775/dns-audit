@@ -127,3 +127,91 @@ def test_the_first_all_decides_the_result(audit):
 def test_exp_modifier_after_all_is_not_flagged(audit):
     card = _spf(audit(_zone("v=spf1 ip4:192.0.2.1 -all exp=explain.t.test"), DOMAIN))
     assert card["status"] == "pass", _texts(card)
+
+
+def test_a_later_negative_include_does_not_replace_the_opening_term(audit):
+    # include:i0 opens the domain; the later -include:i0 never matches for a
+    # sender the first one already passed, so the card must name the positive
+    # term, and the fix must not tell the operator to remove the negative one.
+    result = audit(_zone("v=spf1 include:i0.test -include:i0.test -all",
+                         {"i0.test": {"TXT": ["v=spf1 +all"]}}), DOMAIN)
+    card = _spf(result)
+    assert card["status"] == "fail", card["verdict"]
+    texts = " ".join(_texts(card) + [card.get("fix") or ""])
+    assert "include:i0.test reaches +all" in texts, texts
+    assert "-include:i0.test reaches" not in texts
+    assert "Remove -include:i0.test" not in texts
+
+
+def test_open_spf_without_a_dmarc_record_is_not_called_bypassed(audit):
+    # No DMARC record means no policy to bypass: the tile reports no DMARC,
+    # not a bypassed policy, and does not say forged mail passes DMARC.
+    zone = _zone("v=spf1 include:i0.test -all", {"i0.test": {"TXT": ["v=spf1 +all"]}})
+    del zone[f"_dmarc.{DOMAIN}"]
+    tile = audit(zone, DOMAIN)["executive_summary"]["spoofing_protection"]
+    assert tile["label"] == "None", tile
+    assert tile["color"] == "red", tile
+    assert "passes DMARC" not in tile["detail"], tile
+
+
+def test_open_spf_with_a_dmarc_record_is_bypassed(audit):
+    tile = audit(_zone("v=spf1 include:i0.test -all", {"i0.test": {"TXT": ["v=spf1 +all"]}}),
+                 DOMAIN)["executive_summary"]["spoofing_protection"]
+    assert tile["label"] == "Bypassed", tile
+
+
+def _many(n):
+    return {f"s{i}.test": {"TXT": ["v=spf1 ip4:198.51.100.%d -all" % i]} for i in range(n)}
+
+
+def test_an_open_include_past_the_lookup_limit_is_not_a_pass(audit):
+    # RFC 7208 section 4.6.4: ten include: lookups come first, so a receiver
+    # that enforces the limit returns PermError before it reaches the open
+    # include. The card must not say forged mail passes SPF and DMARC.
+    spf = "v=spf1 " + " ".join(f"include:s{i}.test" for i in range(10)) + \
+        " include:i0.test -all"
+    extra = dict(_many(10), **{"i0.test": {"TXT": ["v=spf1 +all"]}})
+    result = audit(_zone(spf, extra), DOMAIN)
+    card = _spf(result)
+    assert card["status"] == "fail"
+    assert card["verdict"] != "Authorizes the entire internet to send as you"
+    assert "PermError" in card["verdict"], card["verdict"]
+    assert "passes DMARC too" not in card["explanation"]
+    texts = " ".join(_texts(card))
+    assert "a forger passes SPF" not in texts
+    assert "Reaching it takes 11 DNS lookups" in texts, texts
+    assert "include:i0.test" in texts
+    tile = result["executive_summary"]["spoofing_protection"]
+    assert tile["label"] != "Bypassed", tile
+    # Cutting lookups alone would bring the open include under the limit.
+    assert card["fix"].startswith("Remove include:i0.test"), card["fix"]
+
+
+def test_an_open_include_before_the_lookup_limit_still_opens_the_domain(audit):
+    # Reached on the first lookup: receivers pass every sender there before
+    # the later terms push the count past 10.
+    spf = "v=spf1 include:i0.test " + " ".join(f"include:s{i}.test" for i in range(10)) + " -all"
+    extra = dict(_many(10), **{"i0.test": {"TXT": ["v=spf1 +all"]}})
+    card = _spf(audit(_zone(spf, extra), DOMAIN))
+    assert card["verdict"] == "Authorizes the entire internet to send as you"
+    card_text = card["explanation"] + " ".join(_texts(card))
+    assert "for any message from this domain" not in card_text
+    assert "include:i0.test comes before that point" in card_text
+
+
+def test_a_negative_term_before_the_opening_qualifies_the_message(audit):
+    # 192.0.2.1 matches -ip4 first and fails (RFC 7208 section 4.6.2), so the
+    # finding must not say SPF passes for every server.
+    card = _spf(audit(_zone("v=spf1 -ip4:192.0.2.1/32 include:i0.test -all",
+                            {"i0.test": {"TXT": ["v=spf1 +all"]}}), DOMAIN))
+    assert card["verdict"] == "Authorizes the entire internet to send as you"
+    texts = " ".join(_texts(card))
+    assert "SPF passes for any server on the internet" not in texts, texts
+    assert "an earlier -, ~ or ? term has not already matched" in texts
+    assert "SPF passes for anyone" not in card["explanation"]
+
+
+def test_no_earlier_negative_term_keeps_the_plain_message(audit):
+    card = _spf(audit(_zone("v=spf1 ip4:192.0.2.1 include:i0.test -all",
+                            {"i0.test": {"TXT": ["v=spf1 +all"]}}), DOMAIN))
+    assert "SPF passes for any server on the internet" in " ".join(_texts(card))

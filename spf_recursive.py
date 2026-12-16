@@ -495,28 +495,52 @@ def open_authorizations(tree: Dict[str, Any]) -> List[Dict[str, Any]]:
     records reached by a pass-qualified include or by redirect (a record
     under -include:, ~include: or ?include: is not authorizing, RFC 7208
     section 5.2), and stops in each record at its first "all" (section 5.1).
-    Each entry is {"domain", "term", "breadth", "path"}: path is the chain of
-    domains from the audited one down to the record holding the term, so
-    the card can name the include that opens the domain.
+    Each entry is {"domain", "term", "breadth", "path", "lookups"}: path is
+    the chain of domains from the audited one down to the record holding the
+    term, so the card can name the include that opens the domain. lookups is
+    how many DNS lookup terms (section 4.6.4) a receiver evaluates to reach
+    the term for a sender no earlier term matched, the term itself included.
+    Past 10, a receiver that enforces the limit returns permerror first.
+    narrowed is True when a -, ~ or ? term is evaluated before it on the way
+    down, so a sender that term matches does not get a pass from this one.
     """
     found: List[Dict[str, Any]] = []
 
-    def _walk(node: Dict[str, Any], path: List[str]) -> None:
+    def _walk(node: Dict[str, Any], path: List[str], base: int,
+              narrowed: bool = False) -> None:
         if not node or not node.get("record") or not node.get("authorizing", True):
             return
         here = path + [node.get("domain", "")]
-        for mech in node.get("mechanisms", []):
+        children = node.get("children", [])
+        by_pos = {c.get("mech_pos"): c for c in children}
+        spent = base
+        entry: Dict[Any, int] = {}
+        narrow_at: Dict[Any, bool] = {}
+        for pos, mech in enumerate(node.get("mechanisms", [])):
             raw = mech.get("raw") or ""
+            mtype = mech.get("type")
+            # Modifiers run after every mechanism (section 6.1).
+            cost = 1 if mtype in ("a", "mx", "ptr", "exists", "include") else 0
             breadth = term_breadth(raw)
             if breadth and not mech.get("void"):
                 found.append({"domain": node.get("domain", ""), "term": raw,
-                              "breadth": breadth, "path": here})
+                              "breadth": breadth, "path": here,
+                              "lookups": spent + cost, "narrowed": narrowed})
+            spent += cost
+            child = by_pos.get(pos)
+            if child is not None and mtype == "include":
+                entry[pos] = spent
+                narrow_at[pos] = narrowed
+                spent += child.get("total", 0) or 0
+            if mtype != "redirect" and raw[:1] in ("-", "~", "?"):
+                narrowed = True
             if mechanism_is_all(mech):
                 break
-        for child in node.get("children", []):
-            _walk(child, here)
+        for child in children:
+            pos = child.get("mech_pos")
+            _walk(child, here, entry.get(pos, spent + 1), narrow_at.get(pos, narrowed))
 
-    _walk(tree, [])
+    _walk(tree, [], 0)
     return found
 
 
@@ -672,7 +696,7 @@ def _count_recursive(domain: str, visited: Set[str], depth: int = 0,
     local_voids = 0
     local_macros = []
 
-    for mech in mechanisms:
+    for mech_pos, mech in enumerate(mechanisms):
         mtype = mech["type"]
 
         # RFC 7208 §5.1: terms after 'all' are never evaluated.
@@ -751,6 +775,9 @@ def _count_recursive(domain: str, visited: Set[str], depth: int = 0,
             # How this record was reached, so a broken redirect is not
             # called an include.
             child["via"] = mtype
+            # Which term of this record leads to the child, so a walk can
+            # count the lookups spent before the child is evaluated.
+            child["mech_pos"] = mech_pos
             node["children"].append(child)
             if child.get("lookup_status") == SPF_NXDOMAIN:
                 local_voids += 1
