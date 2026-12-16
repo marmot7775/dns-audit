@@ -205,8 +205,14 @@ After any change to `static/style.css`, `static/app.js`, `static/articles.js` or
 ```bash
 NEW=$(cat static/style.css static/app.js static/theme.js static/articles.js | sha256sum | cut -c1-10) && for f in static/*.html static/articles/*.html; do
   sed -i -E "s|(style\.css\|app\.js\|articles\.js\|theme\.js)\?v=[a-zA-Z0-9]+|\1?v=$NEW|g" "$f"
-done
+done && git rm -q --cached --ignore-unmatch 'deploy/asset-version/*' && rm -f deploy/asset-version/* && touch deploy/asset-version/$NEW && git add deploy/asset-version
 ```
+
+The last step keeps one empty file in `deploy/asset-version/` named after
+the version. nginx gives the year long immutable cache only to a `?v=` that
+names that file, so a page still holding an older version gets the one hour
+policy (deploy/nginx.conf, `$asset_v`). tests/test_asset_version_is_current.py
+fails if the file is missing, stale or not alone.
 
 The glob must include `static/articles/`. `static/*.html` does not match
 nested paths, so an earlier version of this loop updated only the four
