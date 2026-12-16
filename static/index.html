@@ -26,8 +26,8 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png">
     <link rel="preload" href="/static/fonts/dm-sans-normal-latin.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="preload" href="/static/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="stylesheet" href="/static/style.css?v=b101a67411">
-    <script src="/static/theme.js?v=b101a67411"></script>
+    <link rel="stylesheet" href="/static/style.css?v=bcf4767ac6">
+    <script src="/static/theme.js?v=bcf4767ac6"></script>
     <script type="application/ld+json">
     {
         "@context": "https://schema.org",
@@ -360,6 +360,19 @@
             <h3>What is the most important DNS record for email security?</h3>
             <p>DMARC with a policy of reject is the highest-impact change. Move to p=quarantine and then p=reject only after the aggregate reports stop showing new legitimate senders and every one of them aligns, and sign all mail with DKIM first. RFC 9989 says a domain at p=reject must not rely on SPF alone, and that domains whose users post to mailing lists should not publish p=reject. SPF and DKIM provide the underlying authentication that DMARC enforces.</p>
         </section>
+
+        <section class="home-guides" aria-labelledby="guides-heading">
+            <h2 id="guides-heading">Guides</h2>
+            <ul>
+                <li><a href="/articles/dmarcbis">What RFC 9989 changes for your DMARC record</a></li>
+                <li><a href="/articles/p-reject">What to check before you publish p=reject</a></li>
+                <li><a href="/articles/spf-lookups">SPF permerror from too many lookups: how to get back under 10</a></li>
+                <li><a href="/articles/postmaster-tools">Gmail Postmaster Tools without the reputation ratings</a></li>
+                <li><a href="/articles/aprf">What APRF inbox placement reports tell you, and what they don't</a></li>
+                <li><a href="/articles/dnssec">DNSSEC in 2026: what changed and whether you need it</a></li>
+                <li><a href="/articles/dane">DANE for email in 2026</a></li>
+            </ul>
+        </section>
     </main>
 
     <footer class="site-footer">
@@ -386,6 +399,6 @@
             </div>
         </div>
     </footer>
-    <script defer src="/static/app.js?v=b101a67411"></script>
+    <script defer src="/static/app.js?v=bcf4767ac6"></script>
 </body>
 </html>

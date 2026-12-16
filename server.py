@@ -2207,6 +2207,11 @@ if STATIC_DIR.exists():
     async def privacy():
         return FileResponse(str(STATIC_DIR / "privacy.html"))
 
+    @app.get("/SECURITY.md", tags=["Pages"])
+    async def security_md_redirect():
+        # An old home page and a Product Hunt listing linked this path.
+        return RedirectResponse(url="/security", status_code=301)
+
     @app.get("/security", response_class=PlainTextResponse, tags=["Pages"])
     async def security_policy():
         security_path = Path(__file__).parent / "SECURITY.md"
