@@ -289,6 +289,7 @@ def check_mx(domain: str, executor=None) -> Dict[str, Any]:
     null_entries = [(p, h) for p, h in raw_mx if h in (".", "")]
     if null_entries:
         result["null_mx_misconfigured"] = True
+        result["null_mx_count"] = len(null_entries)
         raw_mx = [(p, h) for p, h in raw_mx if h not in (".", "")]
         if raw_mx:
             result["issues"].append(_make_issue(
@@ -298,6 +299,18 @@ def check_mx(domain: str, executor=None) -> Dict[str, Any]:
                 "Senders may treat the domain as refusing all mail, or ignore the null MX.",
                 "Delete the null MX record (. ) if this domain receives mail, or delete the "
                 "other MX records if it does not."))
+        elif len(null_entries) > 1:
+            # Two null MX records differ in preference (a DNS answer holds no
+            # duplicate records), so "wrong preference" would name the wrong
+            # problem when one of them is 0.
+            _prefs = ", ".join(str(p) for p, _ in null_entries)
+            result["issues"].append(_make_issue(
+                "error", "More than one null MX record",
+                f"This domain publishes {len(null_entries)} null MX records, at preferences "
+                f"{_prefs}. A null MX must be the only MX record (RFC 7505 section 3), so "
+                "this set is not a valid null MX.",
+                "Senders may not recognize the declaration that this domain takes no mail.",
+                "Keep one record, 0 . (preference 0, exchange a single dot), and delete the others."))
         else:
             _pref = null_entries[0][0]
             result["issues"].append(_make_issue(

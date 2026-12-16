@@ -41,3 +41,24 @@ def test_an_issue_property_still_passes(audit, value, verdict):
     card = _caa(audit, [(0, "issue", value)])
     assert card["status"] == "pass", card["details"]
     assert card["verdict"] == verdict
+
+
+@pytest.mark.parametrize("extra", [[], [(0, "issuewild", ";")]])
+def test_an_unknown_critical_tag_means_not_any_ca_may_issue(audit, extra):
+    # RFC 8659 section 4.1: a CA that does not understand a critical tag must
+    # not issue, so a set with no issue property and such a tag must not be
+    # described as letting any CA issue.
+    card = _caa(audit, [(128, "tbs", "x")] + extra)
+    assert card["status"] == "warn", card["verdict"]
+    assert card["verdict"] == "A critical tag blocks issuance"
+    texts = " ".join(d.get("text", "") for d in card["details"])
+    assert "any Certificate Authority may issue" not in texts, texts
+    assert "any CA may issue" not in texts
+    assert "The critical tbs record still limits issuance" in texts, texts
+    assert "section 4.1" in texts
+
+
+def test_no_issue_property_without_a_critical_tag_keeps_any_ca_wording(audit):
+    card = _caa(audit, [(0, "iodef", f"mailto:a@{DOMAIN}")])
+    texts = " ".join(d.get("text", "") for d in card["details"])
+    assert "any Certificate Authority may issue" in texts, texts
