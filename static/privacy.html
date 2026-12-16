@@ -77,10 +77,12 @@
             <p>After each use of the <a href="https://aprf.dns-audit.com/">APRF Report Reader</a> or the <a href="https://headers.dns-audit.com/">Header Decoder</a>, the page sends one short note to this server, and it goes into the same log as an audit. When either page opens, it also sends one visit note, so a visit shows even when nothing is read. The reports and headers themselves are not part of any note. Each page of this site sends the same visit note when it opens, so a reader who runs no audit is still counted as a visit.</p>
             <ul>
                 <li>From the APRF Report Reader: how many reports, streams and warnings it read, how the read ended, and how many files it skipped and why, as a short code. No domains, no addresses, and nothing else from inside the reports.</li>
+                <li>From the APRF Report Reader's record check: only how the check ended, as one word: published, look, ignored, none, or unavailable when the lookup did not finish. Not the domain you typed, and not the record.</li>
                 <li>A visit note: only that the page was opened, plus the fields listed below. From a page of this site it also says which page, such as the home page or one article, and only when it is a page this site serves.</li>
                 <li>From the Header Decoder: the overall result, such as pass or fail. No header text, no addresses, and no domains.</li>
                 <li>From every note: the time, the same browser and operating system label, bot flag, and daily visitor token an audit records, the hostname of the page that linked you to the tool or to this site, and, for a use note but not a visit note, whether the run used the built-in sample.</li>
             </ul>
+            <p>Three checks on those pages look names up in public DNS: the record check on the APRF Report Reader, and the signature check and the DNS settings check on the Header Decoder. Each runs only when you press its button. The lookups go from your browser straight to Cloudflare's public DNS service at cloudflare-dns.com, not to this server, so Cloudflare sees your IP address and the names asked for. On the APRF Report Reader those names come from the domain and DKIM selector you typed. On the Header Decoder they come from the domains and DKIM selectors in the headers you pasted. No address, no header text and nothing from a report is part of a lookup.</p>
         </section>
 
         <section class="dbis-section">
@@ -141,7 +143,7 @@
         <section class="dbis-section">
             <h2>Changes</h2>
             <p>This page describes the tool as it works today. When the tool changes, this page changes with it.</p>
-            <p><strong>Last updated:</strong> 14 December 2026</p>
+            <p><strong>Last updated:</strong> 16 December 2026</p>
         </section>
     </main>
     <footer class="site-footer">
