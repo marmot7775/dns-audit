@@ -10,11 +10,20 @@
 # reply starting with "nightly:" so the next run skips it and the thread
 # shows what happened.
 #
+# Trust (2026-12-16). The repositories are public, so strangers can open
+# pull requests and write on threads and issues. collect.py passes on only
+# threads from pull requests opened by the owner, a collaborator or
+# Dependabot, and only replies, issues and "nightly:" markers written by
+# the owner, a collaborator or this job. NIGHTLY_PAT is not on disk while
+# Claude Code runs: checkout does not persist it, Claude gets the job's own
+# GITHUB_TOKEN, and the push step hands the PAT to git for that one push.
+#
 # Secrets:
 #   CLAUDE_CODE_OAUTH_TOKEN  required. From `claude setup-token` on a
 #                            Claude subscription. ANTHROPIC_API_KEY works
 #                            instead if set.
-#   NIGHTLY_PAT              required. A fine grained token for this repo
+#   NIGHTLY_PAT              required, used only by collect.py and the
+#                            push and PR step. A fine grained token for this repo
 #                            with contents and pull requests read and
 #                            write, plus code scanning alerts and
 #                            Dependabot alerts read. The branch is pushed
@@ -65,7 +74,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ secrets.NIGHTLY_PAT }}
+          persist-credentials: false
 
       - uses: actions/setup-python@v7
         with:
@@ -98,7 +107,7 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          github_token: ${{ secrets.NIGHTLY_PAT }}
+          github_token: ${{ github.token }}
           # CodeQL's scheduled scans run as this bot, and the runs they
           # trigger here would otherwise stop with a non-human actor error.
           allowed_bots: "github-advanced-security"
@@ -184,7 +193,14 @@ jobs:
           git config user.email "nightly-fix@users.noreply.github.com"
           git checkout -b "$branch"
           git commit -m "Nightly fix $day: act on unresolved review findings"
-          git push -u origin "$branch"
+          # Drop whatever credentials the Claude step left behind, then
+          # give the PAT to this one push only.
+          git config --local --unset-all http.https://github.com/.extraheader || true
+          git remote set-url origin "https://github.com/$GITHUB_REPOSITORY.git"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+              push -u origin "$branch"
           body="$RUNNER_TEMP/nightly/pr-body.md"
           [ -s "$body" ] || echo "Nightly fix run. See the workflow summary." > "$body"
           url=$(gh pr create --base main --head "$branch" \

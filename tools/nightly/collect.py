@@ -47,6 +47,18 @@ from pathlib import Path
 OUT_DIR = Path(".nightly")
 BOT_AUTHORS = {"coderabbitai"}
 HANDLED_PREFIX = "nightly:"
+# The repositories are public, so anyone can open a pull request, reply on a
+# review thread or comment on an issue. Only text from people GitHub lists as
+# the owner, an organization member or a collaborator, plus this job's own
+# replies, reaches the Claude Code prompt or counts as a "nightly:" handled
+# marker. Everything else is dropped before findings.md is written.
+TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+# Logins this job replies as: report.py posts with GITHUB_TOKEN, which shows
+# as github-actions in GraphQL and github-actions[bot] in REST.
+HANDLER_LOGINS = {"github-actions", "github-actions[bot]"}
+# Pull requests GitHub's own bots open carry no author association but are
+# not a stranger's text.
+TRUSTED_PR_BOTS = {"dependabot", "dependabot[bot]"}
 PAGE_SIZE = 50
 # Threads per run. One Claude Code session fixes a dozen findings well and
 # fifty badly; the rest wait for the next night. Override with NIGHTLY_MAX.
@@ -61,12 +73,13 @@ query($owner: String!, $name: String!, $first: Int!, $after: String) {
     pullRequests(first: $first, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number state title url headRefName mergedAt
+        number state title url headRefName mergedAt authorAssociation
+        author { login }
         reviewThreads(first: 100) {
           nodes {
             id isResolved isOutdated path line
             comments(first: 20) {
-              nodes { author { login } body url }
+              nodes { author { login } authorAssociation body url }
             }
           }
         }
@@ -97,6 +110,11 @@ def clean_body(body: str) -> str:
     body = re.sub(r"<picture>.*?</picture>", "", body, flags=re.DOTALL)
     body = re.sub(r"\n{3,}", "\n\n", body)
     return body.strip()
+
+
+def is_trusted(login: str, association: str | None) -> bool:
+    """True for the owner, members, collaborators and this job's own replies."""
+    return login in HANDLER_LOGINS or (association or "").upper() in TRUSTED_ASSOCIATIONS
 
 
 def all_pull_requests(owner: str, name: str) -> list[dict]:
@@ -131,6 +149,13 @@ def collect_threads(owner: str, name: str) -> tuple[list[dict], int]:
     for pr in all_pull_requests(owner, name):
         if pr["state"] == "OPEN":
             continue
+        # A bot review of a stranger's pull request quotes and reasons
+        # about that stranger's code, so it never reaches the prompt.
+        pr_author = (pr.get("author") or {}).get("login", "")
+        if pr_author not in TRUSTED_PR_BOTS and (
+            (pr.get("authorAssociation") or "").upper() not in TRUSTED_ASSOCIATIONS
+        ):
+            continue
         for thread in pr["reviewThreads"]["nodes"]:
             if thread["isResolved"]:
                 continue
@@ -141,10 +166,12 @@ def collect_threads(owner: str, name: str) -> tuple[list[dict], int]:
             author = (first.get("author") or {}).get("login", "")
             if author not in BOT_AUTHORS:
                 continue
-            if any(
-                c["body"].lstrip().lower().startswith(HANDLED_PREFIX)
+            replies = [
+                c
                 for c in comments[1:]
-            ):
+                if is_trusted((c.get("author") or {}).get("login", ""), c.get("authorAssociation"))
+            ]
+            if any(c["body"].lstrip().lower().startswith(HANDLED_PREFIX) for c in replies):
                 continue
             found.append(
                 {
@@ -163,7 +190,7 @@ def collect_threads(owner: str, name: str) -> tuple[list[dict], int]:
                     "severity": severity(first["body"]),
                     "replies": [
                         {"author": (c.get("author") or {}).get("login", ""), "body": c["body"][:500]}
-                        for c in comments[1:]
+                        for c in replies
                     ],
                 }
             )
@@ -295,20 +322,46 @@ def collect_alerts(repo: str) -> tuple[list[dict], str]:
     return out, ". ".join(notes) + "."
 
 
+def gh_rest_all(path: str, max_pages: int = 20) -> list | None:
+    """GET every page of a REST list; None when the first page fails."""
+    items: list = []
+    sep = "&" if "?" in path else "?"
+    for page in range(1, max_pages + 1):
+        batch = gh_rest(f"{path}{sep}per_page=100&page={page}")
+        if batch is None:
+            return None if page == 1 else items
+        items.extend(batch)
+        if len(batch) < 100:
+            break
+    return items
+
+
 def collect_issues(repo: str) -> tuple[list[dict], str]:
-    """Open issues labeled for the job, oldest first, capped; handled ones skipped."""
-    raw = gh_rest(f"repos/{repo}/issues?state=open&labels={ISSUE_LABEL}&per_page=100&sort=created&direction=asc")
+    """Open issues labeled for the job, oldest first, capped; handled ones skipped.
+
+    Only issues opened by a trusted author count, and only a trusted
+    author's "nightly:" comment marks one handled.
+    """
+    raw = gh_rest_all(f"repos/{repo}/issues?state=open&labels={ISSUE_LABEL}&sort=created&direction=asc")
     if raw is None:
         return [], f"issues labeled {ISSUE_LABEL} could not be read."
     out: list[dict] = []
     skipped = 0
+    untrusted = 0
     for it in raw:
         if "pull_request" in it:
             continue
+        if not is_trusted((it.get("user") or {}).get("login", ""), it.get("author_association")):
+            untrusted += 1
+            continue
         comments = []
         if it.get("comments"):
-            comments = gh_rest(f"repos/{repo}/issues/{it['number']}/comments?per_page=100") or []
-        if any((c.get("body") or "").lstrip().lower().startswith(HANDLED_PREFIX) for c in comments):
+            comments = gh_rest_all(f"repos/{repo}/issues/{it['number']}/comments") or []
+        if any(
+            (c.get("body") or "").lstrip().lower().startswith(HANDLED_PREFIX)
+            and is_trusted((c.get("user") or {}).get("login", ""), c.get("author_association"))
+            for c in comments
+        ):
             skipped += 1
             continue
         out.append(
@@ -323,6 +376,8 @@ def collect_issues(repo: str) -> tuple[list[dict], str]:
     note = f"{len(out)} open issue(s) labeled {ISSUE_LABEL}"
     if skipped:
         note += f", {skipped} already handled"
+    if untrusted:
+        note += f", {untrusted} from untrusted authors ignored"
     if len(out) > MAX_ISSUES:
         note += f", taking the oldest {MAX_ISSUES}"
     return out[:MAX_ISSUES], note + "."
