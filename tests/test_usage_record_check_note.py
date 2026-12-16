@@ -9,6 +9,7 @@ import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import re
 from pathlib import Path
 
 import pytest
@@ -61,6 +62,7 @@ def test_the_privacy_page_names_the_check_note_and_every_word_it_can_hold():
 
 def test_the_privacy_page_says_where_the_browser_lookups_go():
     section = PRIVACY[PRIVACY.index("The APRF Report Reader and Header Decoder"):PRIVACY.index("<h2>", PRIVACY.index("The APRF Report Reader and Header Decoder") + 10)]
-    assert "cloudflare-dns.com" in section
+    # Matched as a sentence, not as a host inside a URL
+    assert re.search(r"Cloudflare's public DNS service at cloudflare-dns\.com, not to this server", section)
     assert "only when you press its button" in section
     assert "Cloudflare sees your IP address and the names asked for" in section
