@@ -10059,12 +10059,45 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
     if tlsa_records and all(hr.get("error") for hr in tlsa_records):
         return _lookup_unavailable_card("DANE", raw, "TLSA records")
 
+    # Every MX host is a hosted provider's (Proofpoint, Mimecast, ...), the
+    # same reasoning as Google above: the TLSA would sit in the provider's
+    # zone, so there is nothing for the domain owner to publish. Microsoft 365
+    # on its new mx.microsoft hosts is left to the generic advice, since the
+    # owner turns DANE on there with Enable-SmtpDaneInbound.
+    if (_host_providers and all(_host_providers)
+            and not any(p.startswith("Microsoft 365") for p in _host_providers)):
+        _names = _join_names(sorted(set(_host_providers)))
+        return {
+            "name": "DANE",
+            "status": "absent",
+            "pill_label": PILL_NOT_APPLICABLE,
+            "verdict": f"Not published by {_names}",
+            "record": None,
+            "configured": False,
+            "explanation": (
+                "DANE (<a href=\"https://datatracker.ietf.org/doc/html/rfc7672\" "
+                "target=\"_blank\" rel=\"noopener\">RFC 7672</a>) requires a TLSA record "
+                "at the mail server's own hostname, inside a DNSSEC-signed zone. This "
+                f"domain's mail is handled by {_names}, so those hostnames are the "
+                "provider's, and it publishes no TLSA records for them. There is nothing "
+                "the domain owner can publish to change that. Ask the provider whether it "
+                "supports inbound DANE. MTA-STS is the transport protection you control."
+            ),
+            "details": [
+                {"type": "info", "text": f"Mail is handled by {_names}, so the MX hostnames are not under this domain's control"},
+                {"type": "info", "text": f"Checked {mx_checked} MX host{'s' if mx_checked != 1 else ''}: no TLSA records published by the provider"},
+            ],
+            "fix": None,
+            "fix_records": None,
+            "ttl_info": format_ttl(raw.get("ttl")),
+        }
+
     # No TLSA, has MX
     details = [
         {"type": "warning", "text": f"Checked {mx_checked} MX host{'s' if mx_checked != 1 else ''}, but no TLSA records found"},
     ]
     if dnssec_ok:
-        details.append({"type": "good", "text": "DNSSEC is enabled and ready for DANE deployment"})
+        details.append({"type": "good", "text": "This domain is DNSSEC-signed. The zone holding each MX host must be signed too"})
     elif dnssec_ok is None:
         details.append({"type": "info", "text": "DNSSEC is also required for DANE to work. The DNSSEC check did not complete on this run"})
     else:
@@ -10570,9 +10603,8 @@ def transform_ct(raw: Dict, domain: str) -> Dict:
             "text": f"{len(expired) - 3} further certificates expired in the last 90 days",
         })
 
-    # Certificate sprawl
-    if len(issuers) > 5:
-        details.append({"type": "info", "text": f"Certificates from {len(issuers)} different CAs. Consider consolidating"})
+    # No "consolidate your CAs" line: several issuers is normal (CDN, hosted
+    # services, ACME), and the Issuers line above already lists them.
 
     # Subdomains
     if subdomains:
