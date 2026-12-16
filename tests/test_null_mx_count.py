@@ -4,7 +4,6 @@ A null MX must be the only MX record. With "0 ." and "10 ." and no real
 host, both the check and the card said the null MX used the wrong
 preference, which named the wrong problem: one of them is at 0.
 """
-import pytest
 
 DOMAIN = "t.test"
 

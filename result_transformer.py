@@ -4275,7 +4275,7 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
         _inherited_testing = (inherited_policy in ("reject", "quarantine")
                               and _parent_tags.get("t") == "y")
         _inherited_testing_sentence = (
-            f"That record sets t=y, so receivers on RFC 9989 "
+            "That record sets t=y, so receivers on RFC 9989 "
             + ("quarantine messages that fail both SPF and DKIM alignment instead of "
                "rejecting them" if inherited_policy == "reject"
                else "take no action on messages that fail authentication")
