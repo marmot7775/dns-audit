@@ -8060,8 +8060,8 @@ h3.services-sub,
 
 .dbis-page { max-width: 68ch; width: 100%; margin: 0 auto; padding: 3rem 1.25rem 4rem; }
 .dbis-article { max-width: 68ch; font-family: var(--font-body); color: var(--text-primary); }
-.dbis-article-title { font-size: var(--font-4xl); font-weight: 700; letter-spacing: -0.03em; color: var(--text-primary); margin-bottom: 0.25rem; line-height: 1.2; }
-.dbis-article-sub { font-size: var(--font-md); color: var(--text-muted); margin-bottom: 2rem; }
+.dbis-article-title { font-size: var(--font-4xl); font-weight: 700; letter-spacing: -0.03em; color: var(--text-primary); margin-bottom: 0.85rem; line-height: 1.2; }
+.dbis-article-sub { font-size: var(--font-md); color: var(--text-muted); margin-bottom: 1.25rem; line-height: 1.6; max-width: 62ch; }
 .dbis-article .article-card-meta { margin-bottom: 2rem; }
 .dbis-lede { font-size: var(--font-md); line-height: 1.75; color: var(--text-secondary); margin-bottom: 1.1rem; font-weight: 400; }
 .dbis-lede strong { color: var(--text-primary); font-weight: 600; }
@@ -9335,6 +9335,20 @@ h4.smap-detail-sub {
 
 .audit-input-section.compact .try-examples {
     display: none;
+}
+
+/* Phones: the label takes its own line and the three examples share the
+   next one evenly, instead of leaving the last one alone on a row. */
+@media (max-width: 480px) {
+    .try-examples-label {
+        flex-basis: 100%;
+    }
+
+    .try-example {
+        flex: 1 1 0;
+        min-width: 0;
+        padding: 0 var(--space-xs);
+    }
 }
 
 /* Five nav links, the divider and the theme toggle overflow a phone, so
