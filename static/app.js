@@ -196,6 +196,8 @@ function setDisclosure(toggle, body, open) {
     toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
     body.classList.toggle('is-hidden', !open);
     body.inert = !open;
+    // Records inside a section that was hidden could not be measured
+    if (open) updateClampButtons(body);
 }
 
 function wireDisclosure(toggle) {
@@ -1266,6 +1268,7 @@ function renderResults(data, selector = '') {
     drafts.forEach((card, i) => draftList.appendChild(
         card.collapsed_line ? createDraftLine(card) : createResultCard(card, checks.length + i)));
     draftSection.classList.toggle('is-hidden', drafts.length === 0);
+    scheduleClampCheck(document.getElementById('results-section') || document);
 
     // Every card renders collapsed, so the button offers Expand All. It has
     // to say what the next click will do.
@@ -1679,6 +1682,7 @@ async function retryCt(data, automatic) {
         const hadFocus = old.contains(document.activeElement);
         const fresh = createResultCard(card, [...document.querySelectorAll('.result-card')].indexOf(old));
         old.replaceWith(fresh);
+        scheduleClampCheck(fresh);
         if (wasOpen) setCardExpanded(fresh, true);
         if (hadFocus) fresh.querySelector('.result-header').focus({ preventScroll: true });
         refreshStatusCounts(data);
@@ -1994,6 +1998,7 @@ function setCardExpanded(card, open) {
     if (header) header.setAttribute('aria-expanded', open ? 'true' : 'false');
     const body = card.querySelector('.result-body');
     if (body) body.inert = !open;
+    if (open) updateClampButtons(card);
 }
 
 // A draft standard that is not published (nearly every domain) is one
@@ -2016,6 +2021,67 @@ function createDraftLine(card) {
         </div>`;
     return el;
 }
+
+// ============================================================
+// Long records: trimmed to three lines with Show full / Show less
+// ============================================================
+
+let _clampSeq = 0;
+let _clampWidth = window.innerWidth;
+let _clampTimer;
+
+// Trims each record that runs past three lines and shows its toggle; a short
+// record keeps the toggle hidden. Measuring needs the record on the page, so
+// this runs after cards are inserted (never inside createResultCard) and
+// again whenever a section or card opens.
+function updateClampButtons(root = document) {
+    root.querySelectorAll('[data-clamp-target]').forEach(text => {
+        const btn = text.closest('.record-block')?.querySelector('[data-toggle-clamp]');
+        if (!btn) return;
+        if (btn.getAttribute('aria-expanded') === 'true') return;
+        // Inside a hidden section nothing has a size yet; the disclosure and
+        // card openers call this again once it shows.
+        if (!text.getClientRects().length) return;
+        text.classList.add('is-clamped');
+        const overflowing = text.scrollHeight > text.clientHeight + 1;
+        btn.hidden = !overflowing;
+        if (!overflowing) text.classList.remove('is-clamped');
+    });
+}
+
+function attachClampToggle(card) {
+    card.querySelectorAll('[data-toggle-clamp]').forEach(btn => {
+        if (btn.dataset.clampBound) return;
+        btn.dataset.clampBound = '1';
+        btn.addEventListener('click', e => {
+            e.stopPropagation();
+            const text = btn.closest('.record-block')?.querySelector('[data-clamp-target]');
+            if (!text) return;
+            const open = btn.getAttribute('aria-expanded') !== 'true';
+            text.classList.toggle('is-clamped', !open);
+            btn.setAttribute('aria-expanded', String(open));
+            btn.textContent = open ? 'Show less' : 'Show full';
+        });
+    });
+}
+
+// Measure now, and again once the web fonts are in: JetBrains Mono arriving
+// late changes where lines break.
+function scheduleClampCheck(root = document) {
+    updateClampButtons(root);
+    if (document.fonts?.ready) document.fonts.ready.then(() => updateClampButtons(root));
+}
+
+// Phones fire resize when the address bar slides; only a width change can
+// change how a record wraps.
+window.addEventListener('resize', () => {
+    clearTimeout(_clampTimer);
+    _clampTimer = setTimeout(() => {
+        if (window.innerWidth === _clampWidth) return;
+        _clampWidth = window.innerWidth;
+        updateClampButtons();
+    }, 150);
+});
 
 function createResultCard(check, index) {
     const card = document.createElement('div');
@@ -2085,6 +2151,9 @@ function createResultCard(check, index) {
             _copyToClipboard(record, btn, 'Copy');
         });
     });
+
+    // Long published records start trimmed to three lines (see updateClampButtons)
+    attachClampToggle(card);
 
     // Change history collapse/expand
     card.querySelectorAll('.cd-header').forEach(hdr => {
@@ -2272,7 +2341,8 @@ function renderCheckBody(check) {
         const highlighted = highlightRecord(check.record, check.name);
         html += `
             <div class="record-block">
-                <span class="record-text">${highlighted}</span>
+                <span class="record-text" id="record-text-${++_clampSeq}" data-clamp-target>${highlighted}</span>
+                <button type="button" class="clamp-btn" data-toggle-clamp aria-controls="record-text-${_clampSeq}" aria-expanded="false" hidden>Show full</button>
                 <button class="copy-btn" aria-label="Copy to clipboard">Copy</button>
             </div>
         `;

@@ -2333,7 +2333,7 @@ h4.result-title,
     border: 1px solid var(--border);
     border-radius: var(--radius);
     padding: var(--space-md);
-    padding-right: 4rem;
+    padding-right: 4.75rem;
     margin: 0.75rem 0;
     word-break: break-all;
     position: relative;
@@ -6872,6 +6872,60 @@ h3.services-sub,
 .record-text {
     word-break: break-all;
     overflow-wrap: break-word;
+}
+
+/* Long published records start at three lines; the toggle under the record
+   opens them (updateClampButtons in app.js shows it only when a record is
+   actually trimmed). */
+.record-text.is-clamped {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+
+.clamp-btn {
+    display: block;
+    margin-top: 0.35rem;
+    min-height: 44px;
+    padding: 0 0.1rem;
+    background: none;
+    border: 0;
+    font-family: var(--font-body);
+    font-size: var(--font-xs);
+    font-weight: 500;
+    color: var(--primary-light);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+}
+
+.clamp-btn:hover {
+    color: var(--text-primary);
+}
+
+.clamp-btn:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+    border-radius: var(--radius-sm);
+}
+
+.clamp-btn[hidden] {
+    display: none;
+}
+
+@media print {
+    .clamp-btn {
+        display: none;
+    }
+
+    .record-text.is-clamped {
+        display: inline;
+        -webkit-line-clamp: unset;
+        line-clamp: unset;
+        overflow: visible;
+    }
 }
 
 /* ==========================================================================
