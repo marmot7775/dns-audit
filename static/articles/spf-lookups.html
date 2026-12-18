@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SPF permerror: how to get back under 10 lookups | dns-audit.com</title>
-    <meta name="description" content="The limit is 10 lookups, the order of your record decides which sender breaks, and flattening trades a problem you can see for one you can't. How to count, what to cut, and what to do when cleanup isn't enough.">
+    <meta name="description" content="The limit is 10 lookups, and record order decides which sender breaks. How to count, what to cut, and what to do when cleanup isn't enough.">
     <meta name="keywords" content="SPF, SPF permerror, SPF lookup limit, RFC 7208, void lookups, SPF flattening, hosted SPF, SPF macros, DMARC, DKIM, email authentication">
     <meta name="author" content="Neil Anuskiewicz">
     <meta property="og:type" content="article">
@@ -14,7 +14,7 @@
     <meta property="og:site_name" content="dns-audit.com">
     <meta property="og:url" content="https://dns-audit.com/articles/spf-lookups">
     <meta property="og:title" content="SPF permerror from too many lookups: how to get back under 10">
-    <meta property="og:description" content="The limit is 10 lookups, the order of your record decides which sender breaks, and flattening trades a problem you can see for one you can't. How to count, what to cut, and what to do when cleanup isn't enough.">
+    <meta property="og:description" content="The limit is 10 lookups, and record order decides which sender breaks. How to count, what to cut, and what to do when cleanup isn't enough.">
     <meta property="og:image" content="https://dns-audit.com/static/og-card.png?v=1">
     <meta property="og:image:width" content="1200">
     <meta property="og:image:height" content="630">
@@ -22,7 +22,7 @@
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:image" content="https://dns-audit.com/static/og-card.png?v=1">
     <meta name="twitter:title" content="SPF permerror from too many lookups: how to get back under 10">
-    <meta name="twitter:description" content="The limit is 10 lookups, the order of your record decides which sender breaks, and flattening trades a problem you can see for one you can't. How to count, what to cut, and what to do when cleanup isn't enough.">
+    <meta name="twitter:description" content="The limit is 10 lookups, and record order decides which sender breaks. How to count, what to cut, and what to do when cleanup isn't enough.">
     <link rel="canonical" href="https://dns-audit.com/articles/spf-lookups">
     <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
     <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png">
@@ -36,7 +36,7 @@
         "@context": "https://schema.org",
         "@type": "TechArticle",
         "headline": "SPF permerror from too many lookups: how to get back under 10",
-        "description": "The limit is 10 lookups, the order of your record decides which sender breaks, and flattening trades a problem you can see for one you can't. How to count, what to cut, and what to do when cleanup isn't enough.",
+        "description": "The limit is 10 lookups, and record order decides which sender breaks. How to count, what to cut, and what to do when cleanup isn't enough.",
         "url": "https://dns-audit.com/articles/spf-lookups",
         "author": {"@type": "Person", "@id": "https://dns-audit.com/about#neil", "name": "Neil Anuskiewicz", "url": "https://dns-audit.com/about"},
         "publisher": {"@type": "Person", "@id": "https://dns-audit.com/about#neil", "name": "Neil Anuskiewicz", "url": "https://dns-audit.com/about"},
@@ -98,7 +98,7 @@
     <main class="dbis-page" id="main-content">
         <article class="dbis-article">
             <h1 class="dbis-article-title">SPF permerror from too many lookups: how to get back under 10</h1>
-            <p class="dbis-article-sub">The limit is 10 lookups, the order of your record decides which sender breaks, and flattening trades a problem you can see for one you can't. How to count, what to cut, and what to do when cleanup isn't enough.</p>
+            <p class="dbis-article-sub">The limit is 10 lookups, and record order decides which sender breaks. How to count, what to cut, and what to do when cleanup isn't enough.</p>
             <p class="article-card-meta">By <a href="/about#neil" rel="author">Neil Anuskiewicz</a><span class="article-card-meta-dot">&middot;</span>Published <time datetime="2026-09-29">September 2026</time>, updated <time datetime="2026-10-01">October 2026</time></p>
             <aside class="short-version" aria-labelledby="short-version-title">
                 <h2 id="short-version-title">The short version</h2>
