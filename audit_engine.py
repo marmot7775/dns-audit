@@ -8418,10 +8418,9 @@ def _build_resilience_analysis(
             "each receiver applies only its own filtering to mail that fails."
         )
         risk = (
-            "p=none is the right starting point for collecting data, but it provides no protection. "
-            "Review DMARC aggregate reports (rua=) to identify all legitimate mail sources, ensure each "
-            "one passes SPF or DKIM with alignment, and then move to p=quarantine. After confirming no "
-            "legitimate mail is being caught, upgrade to p=reject."
+            "p=none is the right starting point for collecting reports, but it protects nothing yet. "
+            "The steps below move you to p=quarantine, then p=reject, once your reports show every "
+            "service that sends as you passing."
         )
     else:
         level = "moderate"
