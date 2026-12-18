@@ -4404,7 +4404,7 @@ function renderChangeSet(cs, host, staged) {
         ${renderStagedPath(staged)}
         ${renderDnsHost(host)}
         <p class="rtc-progress" data-rtc-progress aria-live="polite"></p>
-        <ol class="rtc-list rtc-stepper" data-rtc-list>${entries.map((e, n) => _rcRow(e, n === entries.length - 1)).join('')}</ol>
+        <ol class="rtc-list rtc-stepper" data-rtc-list>${entries.map((e, n) => _rcRow(_dropStageRepeat(e, staged), n === entries.length - 1)).join('')}</ol>
         <div class="rtc-actions">
             <button type="button" class="rtc-copy-all" data-rtc-copy-all>Copy all records</button>
             <button type="button" class="rtc-showall" data-rtc-showall aria-pressed="false">Show every record at once</button>
@@ -4412,6 +4412,13 @@ function renderChangeSet(cs, host, staged) {
         ${rest}
         <p class="rtc-recheck">After you publish, <button type="button" class="rtc-rerun" data-rtc-rerun>run this audit again</button>. The panel headed "Since" near the top of the page lists what changed. DNS changes can take a few minutes to reach resolvers.</p>
     </section>`;
+}
+
+// The stage box above the steps already says when to move on; the step that
+// carries the same sentence as a note would print it a second time.
+function _dropStageRepeat(e, staged) {
+    if (!staged || !staged.condition || !(e.notes || []).includes(staged.condition)) return e;
+    return { ...e, notes: e.notes.filter(n => n !== staged.condition) };
 }
 
 // The staged DMARC path: the next stage only, in plain words. The same

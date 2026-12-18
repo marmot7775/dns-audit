@@ -10,9 +10,10 @@ fixture_result = ui.fixture_result
 def test_faq_shows_first_and_hides_under_a_result(browser, fixture_result):
     ctx, page, errors = _page(browser, "dark", 1280)
     try:
-        assert page.is_visible(".home-faq")
+        assert page.is_visible(".home-faq") and page.is_visible(".home-sample")
         _render(page, fixture_result, open_checks=False)
         assert not page.is_visible(".home-faq")
+        assert not page.is_visible(".home-sample")
         assert page.is_visible(".home-guides")
         page.evaluate("hideResults()")
         assert page.is_visible(".home-faq")
