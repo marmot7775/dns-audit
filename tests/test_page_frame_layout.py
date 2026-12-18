@@ -35,7 +35,9 @@ def test_results_land_below_the_sticky_header(browser, fixture_result, width):  
 
 @pytest.mark.parametrize("path", ["/", "/about"])
 def test_footer_reaches_the_bottom_of_a_short_page(browser, path):  # noqa: F811
-    ctx = browser.new_context(viewport={"width": 1280, "height": 2400})
+    # Taller than either page, so both are short pages here; the home page
+    # passed 2400px when the sample result went in.
+    ctx = browser.new_context(viewport={"width": 1280, "height": 4000})
     page = ctx.new_page()
     page.route("**/*", _serve)
     page.goto("http://dns-audit.test" + path)
