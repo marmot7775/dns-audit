@@ -26,8 +26,8 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png">
     <link rel="preload" href="/static/fonts/dm-sans-normal-latin.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="preload" href="/static/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="stylesheet" href="/static/style.css?v=94e7bc136b">
-    <script src="/static/theme.js?v=94e7bc136b"></script>
+    <link rel="stylesheet" href="/static/style.css?v=1f82599797">
+    <script src="/static/theme.js?v=1f82599797"></script>
     <script type="application/ld+json">
     {
         "@context": "https://schema.org",
@@ -54,7 +54,7 @@
                 "name": "What does this DNS security audit check?",
                 "acceptedAnswer": {
                     "@type": "Answer",
-                    "text": "It runs 12 checks: DMARC, SPF, DKIM, MX, MTA-STS, TLS-RPT, BIMI, DNSSEC, CAA, DANE, nameservers, and Certificate Transparency. Each one reports pass, warning, fail, not configured, or not checked with the specific finding and a copy-paste fix where one applies."
+                    "text": "It runs 12 checks: DMARC, SPF, DKIM, MX, MTA-STS, TLS-RPT, BIMI, DNSSEC, CAA, DANE, nameservers, and Certificate Transparency. Each one comes back as Pass, Could be stronger, Needs fixing, Optional (not set up), or Not checked, with the finding and a record to copy where a fix applies."
                 }
             },
             {
@@ -352,7 +352,7 @@
         <section class="home-faq" aria-labelledby="faq-heading">
             <h2 id="faq-heading">Common questions</h2>
             <h3>What does this DNS security audit check?</h3>
-            <p>It runs 12 checks: DMARC, SPF, DKIM, MX, MTA-STS, TLS-RPT, BIMI, DNSSEC, CAA, DANE, nameservers, and Certificate Transparency. Each one reports pass, warning, fail, not configured, or not checked with the specific finding and a copy-paste fix where one applies.</p>
+            <p>It runs 12 checks: DMARC, SPF, DKIM, MX, MTA-STS, TLS-RPT, BIMI, DNSSEC, CAA, DANE, nameservers, and Certificate Transparency. Each one comes back as Pass, Could be stronger, Needs fixing, Optional (not set up), or Not checked, with the finding and a record to copy where a fix applies.</p>
             <h3>What is RFC 9989, and is it the same thing as DMARCbis?</h3>
             <p>RFC 9989 is the core DMARC protocol, published May 2026 on the IETF Standards Track. It does not stand alone: RFC 9990 covers aggregate reporting and RFC 9991 covers failure reporting. All three obsolete RFC 7489. RFC 9989 also obsoletes RFC 9091, and RFC 9991 updates RFC 6591. RFC 9989 introduces the DNS tree walk and the psd= and t= tags, brings np= in from RFC 9091, and removes the pct, rf, and ri tags. DMARCbis was the IETF working group's name for the revision effort, so the two names refer to the same work. Now that it is published, the standard is RFC 9989. This tool assesses your record against it.</p>
             <h3>Is this tool free?</h3>
@@ -363,14 +363,43 @@
 
         <section class="home-guides" aria-labelledby="guides-heading">
             <h2 id="guides-heading">Guides</h2>
-            <ul>
-                <li><a href="/articles/dmarcbis">What RFC 9989 changes for your DMARC record</a></li>
-                <li><a href="/articles/p-reject">What to check before you publish p=reject</a></li>
-                <li><a href="/articles/spf-lookups">SPF permerror from too many lookups: how to get back under 10</a></li>
-                <li><a href="/articles/postmaster-tools">Gmail Postmaster Tools without the reputation ratings</a></li>
-                <li><a href="/articles/aprf">What APRF inbox placement reports tell you, and what they don't</a></li>
-                <li><a href="/articles/dnssec">DNSSEC in 2026: what changed and whether you need it</a></li>
-                <li><a href="/articles/dane">DANE for email in 2026</a></li>
+            <p class="home-guides-intro">Longer reads on the records this audit checks. <a href="/articles">All articles</a></p>
+            <ul class="guide-cards">
+                <li class="guide-card guide-card-dmarc">
+                    <span class="guide-card-tag">DMARC</span>
+                    <a href="/articles/dmarcbis">What RFC 9989 changes for your DMARC record</a>
+                    <span class="guide-card-desc">The Public Suffix List is out, the DNS tree walk is in, and your record needs a few small edits.</span>
+                </li>
+                <li class="guide-card guide-card-p-reject">
+                    <span class="guide-card-tag">DMARC</span>
+                    <a href="/articles/p-reject">What to check before you publish p=reject</a>
+                    <span class="guide-card-desc">DKIM on every stream, why forwarding breaks SPF, and when a domain is ready.</span>
+                </li>
+                <li class="guide-card guide-card-spf">
+                    <span class="guide-card-tag">SPF</span>
+                    <a href="/articles/spf-lookups">SPF permerror from too many lookups: how to get back under 10</a>
+                    <span class="guide-card-desc">How to count lookups, what to cut, and why flattening by hand makes it worse.</span>
+                </li>
+                <li class="guide-card guide-card-postmaster">
+                    <span class="guide-card-tag">Gmail</span>
+                    <a href="/articles/postmaster-tools">Gmail Postmaster Tools without the reputation ratings</a>
+                    <span class="guide-card-desc">How to read the compliance checklist and verdict that replaced the ratings.</span>
+                </li>
+                <li class="guide-card guide-card-aprf">
+                    <span class="guide-card-tag">APRF</span>
+                    <a href="/articles/aprf">What APRF inbox placement reports tell you, and what they don't</a>
+                    <span class="guide-card-desc">Where your signed mail landed, why the numbers are rough, and whether to publish.</span>
+                </li>
+                <li class="guide-card guide-card-dnssec">
+                    <span class="guide-card-tag">DNSSEC</span>
+                    <a href="/articles/dnssec">DNSSEC in 2026: what changed and whether you need it</a>
+                    <span class="guide-card-desc">What it protects, where it falls short, and what a good deployment looks like.</span>
+                </li>
+                <li class="guide-card guide-card-dane">
+                    <span class="guide-card-tag">DANE</span>
+                    <a href="/articles/dane">DANE for email in 2026</a>
+                    <span class="guide-card-desc">The SMTP version is in production at scale, and the old objections have mostly gone.</span>
+                </li>
             </ul>
         </section>
     </main>
@@ -399,6 +428,6 @@
             </div>
         </div>
     </footer>
-    <script defer src="/static/app.js?v=94e7bc136b"></script>
+    <script defer src="/static/app.js?v=1f82599797"></script>
 </body>
 </html>

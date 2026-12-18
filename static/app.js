@@ -753,6 +753,7 @@ function showLoading() {
         <div class="loading-status" id="loading-status" aria-live="polite">Starting audit...</div>
     `;
     resultsSection.style.display = 'none';
+    document.body.classList.remove('showing-results');
     auditBtn.disabled = true;
     auditBtn.classList.add('is-loading');
 
@@ -796,6 +797,7 @@ function hideLoading() {
 
 function hideResults() {
     resultsSection.style.display = 'none';
+    document.body.classList.remove('showing-results');
 }
 
 function showError(message, kind = '') {
@@ -897,6 +899,7 @@ function renderResults(data, selector = '') {
         if (renderSeq !== auditSeq) return;
         hideLoading();
         resultsSection.style.display = 'block';
+        document.body.classList.add('showing-results');
 
         // Compact the input section so results are visible above the fold
         document.querySelector('.audit-input-section')?.classList.add('compact');
