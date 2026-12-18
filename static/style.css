@@ -832,6 +832,7 @@ main {
 
 .home-faq p {
     margin: 0;
+    max-width: 68ch;
     font-size: var(--font-md);
     line-height: 1.65;
     color: var(--text-secondary);
@@ -851,23 +852,117 @@ main {
     color: var(--text-primary);
 }
 
-.home-guides ul {
+.home-guides-intro {
+    margin: calc(-1 * var(--space-xs)) 0 var(--space-lg);
+    font-size: var(--font-md);
+    color: var(--text-secondary);
+}
+
+.home-guides-intro a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    margin-left: var(--space-xs);
+    color: var(--primary);
+}
+
+.guide-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+    gap: var(--space-md);
     margin: 0;
     padding: 0;
     list-style: none;
 }
 
-.home-guides a {
-    display: inline-block;
-    padding: 11px 0;
-    font-size: var(--font-md);
-    line-height: 1.4;
-    color: var(--primary);
+/* The title link covers the whole card, so the card is one target. */
+.guide-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-xs);
+    padding: var(--space-lg);
+    padding-left: calc(var(--space-lg) + 4px);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    transition: border-color var(--duration) var(--ease), transform var(--duration) var(--ease);
 }
 
-.home-guides a:focus-visible {
+.guide-card::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 4px;
+    background: var(--primary);
+}
+
+.guide-card-dmarc::before,
+.guide-card-p-reject::before { background: var(--dmarcbis); }
+.guide-card-spf::before { background: var(--ttl-long-text); }
+
+.guide-card:hover {
+    border-color: var(--primary-border);
+    transform: translateY(-1px);
+}
+
+.guide-card-tag {
+    align-self: flex-start;
+    padding: 0.1rem 0.45rem;
+    border-radius: var(--radius-sm);
+    background: var(--surface-hover);
+    font-size: var(--font-xs);
+    font-weight: 500;
+    color: var(--text-secondary);
+}
+
+.guide-card a {
+    font-size: var(--font-md);
+    font-weight: 700;
+    line-height: 1.35;
+    letter-spacing: -0.01em;
+    color: var(--text-primary);
+    text-decoration: none;
+}
+
+.guide-card a::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+}
+
+.guide-card:hover a {
+    color: var(--primary-light);
+}
+
+.guide-card a:focus-visible {
+    outline: none;
+}
+
+.guide-card:has(a:focus-visible) {
     outline: 2px solid var(--border-focus);
     outline-offset: 2px;
+}
+
+.guide-card-desc {
+    font-size: var(--font-sm);
+    line-height: 1.55;
+    color: var(--text-secondary);
+}
+
+/* The questions are for a first visit; under a result they only push the
+   page further down. */
+body.showing-results .home-faq {
+    display: none;
+}
+
+body.showing-results .home-guides {
+    padding-top: var(--space-2xl);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .guide-card:hover { transform: none; }
 }
 
 /* ==========================================================================
@@ -1615,9 +1710,10 @@ main {
 .ct-late-open {
     font: inherit;
     cursor: pointer;
-    display: inline-block;
-    min-height: 44px;
-    padding: 0 0.25rem;
+    display: inline;
+    /* Inline, so the sentence keeps its spacing; the padding gives a 44px
+       target without growing the line. */
+    padding: 14px 0;
     background: none;
     border: 0;
     color: var(--primary);
@@ -2056,7 +2152,8 @@ h2.tech-heading {
     margin: 0;
 }
 
-.tech-section .tech-toggle {
+.tech-section .tech-toggle,
+.services-section .services-toggle {
     width: 100%;
     justify-content: space-between;
     padding: 0 var(--space-md);
@@ -2070,7 +2167,8 @@ h2.tech-heading {
     color: var(--text-primary);
 }
 
-.tech-section .tech-toggle:hover {
+.tech-section .tech-toggle:hover,
+.services-section .services-toggle:hover {
     border-color: var(--primary-border);
 }
 
@@ -4936,6 +5034,30 @@ input[type="search"],
     color: var(--primary);
 }
 
+.es-count[data-plan-tier]::before {
+    content: "";
+    width: 0.5rem;
+    height: 0.5rem;
+    margin-right: 0.4rem;
+    border-radius: 50%;
+    background: var(--text-tertiary);
+}
+
+.es-count[data-plan-tier="critical"]::before { background: var(--fail); }
+.es-count[data-plan-tier="high"]::before { background: var(--warn); }
+.es-count[data-plan-tier="medium"]::before { background: var(--primary-light); }
+
+@media (max-width: 640px) {
+    .es-subline-text {
+        display: block;
+        margin-bottom: var(--space-xs);
+    }
+
+    .es-counts {
+        display: flex;
+    }
+}
+
 @media (max-width: 640px) {
     .es-count {
         min-height: 44px;
@@ -5102,7 +5224,7 @@ input[type="search"],
 /* Services found in your DNS: one closed section for the vendor list and
    the email platform. */
 .services-section {
-    margin-top: var(--space-2xl);
+    margin-top: var(--space-md);
 }
 
 h2.services-heading {
@@ -7944,6 +8066,8 @@ h3.services-sub,
 .dbis-lede { font-size: var(--font-md); line-height: 1.75; color: var(--text-secondary); margin-bottom: 1.1rem; font-weight: 400; }
 .dbis-lede strong { color: var(--text-primary); font-weight: 600; }
 .dbis-section { margin-top: 3rem; }
+/* A section that opens with a paragraph continues the lede: no gap. */
+.dbis-lede + .dbis-section:not(:has(> h2:first-child)) { margin-top: 0; }
 .dbis-section h2 { font-size: var(--font-2xl); font-weight: 700; color: var(--text-primary); letter-spacing: -0.025em; margin-bottom: 0.85rem; line-height: 1.3; }
 .dbis-section p { font-size: var(--font-md); color: var(--text-secondary); line-height: 1.75; margin-bottom: 1.1rem; }
 .dbis-section a,
