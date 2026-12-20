@@ -42,7 +42,7 @@ dns-audit.com reads public DNS for the domain you name, and nothing else: no pas
 ## What it does not do
 
 - No blocklist lookups.
-- No mail sending and no SMTP connections. Outbound traffic is DNS (to the system resolver plus 1.1.1.1 and 8.8.8.8 by default) plus HTTPS fetches of MTA-STS policies, BIMI logos, and certificate logs (crt.sh, with Cert Spotter as the fallback), and error reports to Sentry when SENTRY_DSN is set.
+- No mail sending and no SMTP connections. Outbound traffic is DNS (to the system resolver plus 1.1.1.1 and 8.8.8.8 by default; the DNSSEC check always asks 9.9.9.9, 1.1.1.1, 1.0.0.1 and 8.8.8.8, and its check for broken signatures asks 9.9.9.9 and 8.8.4.4 directly; the nameserver and DNSSEC checks also query the domain's own nameservers and its parent zone's directly) plus HTTPS fetches of MTA-STS policies, BIMI logos, and certificate logs (crt.sh, with Cert Spotter as the fallback), and error reports to Sentry when SENTRY_DSN is set.
 - No accounts.
 - No stored audit history beyond the 90-day DNS snapshot table. Results are cached in memory for five minutes. Usage is logged: the request log keeps each audit's domain, scope, duration and coarse browser labels, plus a short usage note from each of the two sister tools. Every field is listed on [the privacy page](https://dns-audit.com/privacy).
 
@@ -150,7 +150,7 @@ All optional, read from the environment ([config.py](config.py)):
 
 | Variable | Default | What it sets |
 |----------|---------|--------------|
-| `AUDIT_NAMESERVERS` | the system's upstreams plus 1.1.1.1 and 8.8.8.8 | The nameservers the audit queries, comma separated |
+| `AUDIT_NAMESERVERS` | the system's upstreams plus 1.1.1.1 and 8.8.8.8 | The nameservers the audit queries, comma separated. The DNSSEC check and its broken-signature probe always use the fixed public resolvers listed above |
 | `TRUSTED_PROXY_IPS` | `127.0.0.1,::1` | Peers whose `X-Real-IP` header is trusted |
 | `RATE_LIMIT_MAX`, `RATE_LIMIT_WINDOW` | `10`, `60` | Requests per IP per window, in seconds |
 | `MAX_CONCURRENT_AUDITS` | `8` | Audits running at once |

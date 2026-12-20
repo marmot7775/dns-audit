@@ -50,7 +50,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 import dns.resolver
 import dns.exception
 
-from audit_engine import AUDIT_THREAD_CEILING, SCOPE_CHECKS, resolve_scope, retry_ct_card, run_full_audit
+from audit_engine import (AUDIT_THREAD_CEILING, DNSSEC_PROBE_NAMESERVERS, SCOPE_CHECKS,
+                          resolve_scope, retry_ct_card, run_full_audit)
 from config import (
     LOG_DIR, LOG_LEVEL, CACHE_TTL, CACHE_MAX_SIZE,
     RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, RATE_LIMIT_MAX_IPS,
@@ -58,7 +59,7 @@ from config import (
     DOMAIN_PATTERN, SELECTOR_PATTERN,
     TRUSTED_PROXY_IPS, BUILD_SHA, ENVIRONMENT,
 )
-from dns_tools import AUDIT_UPSTREAMS, normalize_domain
+from dns_tools import _DNSSEC_NAMESERVERS, AUDIT_UPSTREAMS, normalize_domain
 import plan_records
 import step_check
 from ua_classify import is_bot, ua_summary
@@ -149,6 +150,10 @@ except PermissionError:
 # dns_tools, which is imported before logging is configured, so an INFO line
 # there would be dropped.
 log.info("Audit nameservers: %s", ", ".join(AUDIT_UPSTREAMS))
+# AUDIT_NAMESERVERS does not reach these: the DNSSEC check and its bogus-zone
+# probe always ask fixed public resolvers (README, privacy page).
+log.info("DNSSEC resolvers (fixed): %s; bogus-zone probe: %s",
+         ", ".join(_DNSSEC_NAMESERVERS), ", ".join(DNSSEC_PROBE_NAMESERVERS))
 
 
 # Thread headroom (Doc 102). The audit pools can hold AUDIT_THREAD_CEILING
@@ -366,6 +371,17 @@ def _joined_status(shared):
     if shared.get("_refused"):
         return "refused", shared.get("error")
     return _audit_status(shared)
+
+
+def _joined_busy_refusal(shared) -> bool:
+    """True when the audit this request joined was refused as busy.
+
+    No audit ran, the same as a busy refusal of the request itself, which
+    writes no log line, so the follower writes none either. It used to log
+    status "error", counting a busy refusal as a failed audit only when
+    someone had joined it.
+    """
+    return shared.get("error") == "server_busy"
 
 
 def _log_audit(request: Request, domain: str, scope: Optional[str],
@@ -917,8 +933,12 @@ def _validate_selector(selector: Optional[str], domain: str) -> Optional[str]:
     <selector>._domainkey.<domain>, which has to fit in 253 characters too;
     a selector that passes SELECTOR_PATTERN alone could make a name dnspython
     refuses (NameTooLong), and the card then said "not found" in red.
+
+    Lowercased too: DNS names are case insensitive and the audit gives the
+    same card for any case, so google, Google and GOOGLE share one cache key
+    and one in-flight audit instead of running three.
     """
-    selector = selector.strip() if selector else None
+    selector = selector.strip().lower() if selector else None
     if selector and not SELECTOR_PATTERN.match(selector):
         raise HTTPException(status_code=400, detail="Invalid DKIM selector. Use letters, digits, hyphens and underscores, with periods between parts.")
     if selector and len(selector) + len("._domainkey.") + len(domain) > 253:
@@ -1088,9 +1108,10 @@ async def audit_domain(
         # follower.
         shared = await asyncio.shield(_audit_future)
         log_status, log_error = _joined_status(shared)
-        _log_audit(request, domain, scope, round(time.time() - req_start, 2),
-                   len(shared.get("checks", [])), source="web",
-                   status=log_status, error=log_error, cached=True)
+        if not _joined_busy_refusal(shared):
+            _log_audit(request, domain, scope, round(time.time() - req_start, 2),
+                       len(shared.get("checks", [])), source="web",
+                       status=log_status, error=log_error, cached=True)
         # The leader can exit without a result: it returns 503 when the
         # concurrency budget is full, before _payload is ever set. Followers
         # then received the generic error dict with HTTP 200, telling them the
@@ -1682,9 +1703,10 @@ async def audit_pdf(
                 data = await asyncio.shield(_pdf_future)
                 _pdf_future = None  # a follower must not resolve or pop it
                 log_status, log_error = _joined_status(data)
-                _log_audit(request, domain, scope, round(time.time() - req_start, 2),
-                           len(data.get("checks", [])), source="pdf",
-                           status=log_status, error=log_error, cached=True)
+                if not _joined_busy_refusal(data):
+                    _log_audit(request, domain, scope, round(time.time() - req_start, 2),
+                               len(data.get("checks", [])), source="pdf",
+                               status=log_status, error=log_error, cached=True)
                 if data.get("error"):
                     return _pdf_error_response(data)
             else:

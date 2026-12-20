@@ -109,12 +109,20 @@
     "audits run" is the lines without cached; a reader that counts volume,
     durations or repeat domains has to skip cached and refused lines to keep
     the meaning those counts had before.
+  - Requests turned away before anything runs write no line (2026-12-20,
+    the privacy page says the same): busy (503), rate limited (429), invalid
+    domain, selector or scope (400), and a request that joined an audit
+    whose leader was refused as busy. Logging them would let one client
+    write lines as fast as it sends requests; nginx's access log still has
+    their status codes.
   - `ua` is coarse labels only, "<browser family> / <OS family>", never a raw
     user-agent string and never a version number. Browser families: Chrome,
     Firefox, Safari, Edge, other, bot/tool, unknown. OS families: Windows,
     macOS, Linux, iOS, Android, other, unknown.
   - `bot` is a boolean derived in `ua_classify.is_bot()` from the full user
-    agent, and it has to be computed before `ua_summary()` reduces the string.
+    agent (it matches "bot" as a token, so a CUBOT phone is a person, and
+    names Lighthouse, Google-InspectionTool and Pingdom as tools), and it
+    has to be computed before `ua_summary()` reduces the string.
     The labels do not carry enough to tell a crawler from a person, so any
     reader that tries to re-derive bot status from `ua` gets nothing. Read the
     `bot` field.

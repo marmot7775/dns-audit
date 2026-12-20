@@ -3293,6 +3293,12 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
     return result
 
 
+# The two servers the bogus-zone probe asks directly, whatever
+# AUDIT_NAMESERVERS says: a strict validating resolver, then a path with
+# checking disabled. Named on the privacy page and in the README.
+DNSSEC_PROBE_NAMESERVERS = ("9.9.9.9", "8.8.4.4")
+
+
 def _probe_dnssec_bogus(domain: str) -> bool:
     """Probe whether a zone is in BOGUS DNSSEC state.
 
@@ -3313,8 +3319,7 @@ def _probe_dnssec_bogus(domain: str) -> bool:
     disagreeing with the other — returns False. The probe fails closed
     so that ambiguous evidence cannot produce a false positive.
     """
-    VALIDATING_NS = "9.9.9.9"
-    UNVALIDATING_NS = "8.8.4.4"
+    VALIDATING_NS, UNVALIDATING_NS = DNSSEC_PROBE_NAMESERVERS
     TIMEOUT = 6.0
 
     def _ask(ns_ip: str, qtype: str, *, want_dnssec: bool, checking_disabled: bool):
