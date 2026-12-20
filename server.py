@@ -1846,8 +1846,11 @@ _APRF_CHECK_STATUSES = {"published", "look", "ignored", "none", "unavailable"}
 # strings name the file and can quote the parse error; neither is sent here.
 # "parse_failed" is the fall-through, and the one code that can mean a bug in
 # the reader rather than a file that was wrong to begin with.
+# too_deep and unsupported_format: the reader sends them since aprf-reader
+# #109. A code not listed here is dropped from the note, not counted.
 _SKIP_CODES = {"nested_archive", "encrypted", "too_large", "unpack_failed",
-               "no_report_attached", "zip_too_many", "parse_failed"}
+               "no_report_attached", "zip_too_many", "parse_failed",
+               "too_deep", "unsupported_format"}
 _USAGE_MAX_BODY = 4096
 # Per IP and hour; a note past this is dropped, and audits are not affected
 _USAGE_PER_HOUR = 120

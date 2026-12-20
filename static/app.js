@@ -529,9 +529,12 @@ domainInput.addEventListener('input', _clearInlineError);
 function normalizeDomain(input) {
     if (!input) return '';
     let d = input.toLowerCase().trim();
-    if (d.includes('@')) d = d.split('@').pop();
     d = d.replace(/^https?:\/\//, '');
+    // The server's order (dns_tools.normalize_domain): cut the path, query
+    // and fragment before looking for an "@". Only an "@" in the authority
+    // names the host; one in /contact?to=a@example.net does not.
     d = d.split('/')[0].split('?')[0].split('#')[0];
+    if (d.includes('@')) d = d.split('@').pop();
     // Strip port (e.g. example.com:443)
     if (d.includes(':')) d = d.split(':')[0];
     // Doc 68: punycode, so an internationalized name reaches DOMAIN_RE and
@@ -550,7 +553,7 @@ function normalizeDomain(input) {
     } catch (e) {
         // Same reasoning, for the inputs it does throw on.
     }
-    d = d.replace(/\.$/, '');
+    d = d.replace(/\.+$/, '');
     return d;
 }
 
