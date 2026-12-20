@@ -40,8 +40,8 @@ def _open(browser, fixture_result, path="/", errors_for=()):
 
 
 def _audit(page, seen, domain):
-    # Enter does not submit while the Run Audit button is still disabled.
-    page.wait_for_function("!auditInFlight && !document.getElementById('audit-btn').disabled")
+    # Enter does nothing while the previous audit is still in flight.
+    page.wait_for_function("!auditInFlight && !document.getElementById('audit-btn').hasAttribute('aria-disabled')")
     before = len(seen)
     page.fill("#domain-input", domain)
     page.press("#domain-input", "Enter")

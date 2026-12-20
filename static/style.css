@@ -863,7 +863,8 @@ body.showing-results .home-sample {
     transform: scale(0.98);
 }
 
-.audit-btn:disabled {
+.audit-btn:disabled,
+.audit-btn[aria-disabled="true"] {
     opacity: 0.65;
     cursor: not-allowed;
     transform: none;
@@ -871,7 +872,8 @@ body.showing-results .home-sample {
 
 /* While an audit runs the label is the status the reader watches, so it
    stays at full strength: dimmed, white on the blue fell to 3.4:1. */
-.audit-btn.is-loading:disabled {
+.audit-btn.is-loading:disabled,
+.audit-btn.is-loading[aria-disabled="true"] {
     opacity: 1;
 }
 
@@ -2236,11 +2238,15 @@ a.tag { text-decoration: none; }
 
 /* A tag that is also a control keeps a 44px touch target around its 22px
    face: the ::after box is the hit area. Rows of them wrap with a row gap of
-   at least 22px so neighbouring targets never overlap. */
+   at least 22px so neighbouring targets never overlap. The face is at least
+   44px wide too, since the ::after box is only as wide as the tag: "All" and
+   a short Recent chip were 31px to 39px wide. */
 .tag-hit {
     position: relative;
     border: 0;
     cursor: pointer;
+    min-width: 44px;
+    justify-content: center;
 }
 
 .tag-hit::after {
@@ -7473,6 +7479,41 @@ h3.services-sub,
     margin-top: 0.1em;
 }
 
+/* At 360 and narrower the long nowrap "Optional, not set up" pill squeezed
+   the title beside it to 75px and cut it ("Encrypti... for incoming mail").
+   The header becomes a grid: icon, title and chevron on the first line, the
+   pill and the verdict under the title. No ellipsis: a check name is never
+   cut. */
+@media (max-width: 360px) {
+    .result-header {
+        display: grid;
+        grid-template-columns: 16px minmax(0, 1fr) auto;
+        column-gap: 0.5rem;
+        row-gap: 0.35rem;
+    }
+
+    .result-header > .status-icon { grid-area: 1 / 1; }
+
+    .result-title {
+        grid-area: 1 / 2;
+        overflow: visible;
+        text-overflow: clip;
+        overflow-wrap: anywhere;
+    }
+
+    .result-header > .result-chevron { grid-area: 1 / 3; }
+
+    .result-header > .tag {
+        grid-area: 2 / 2 / 3 / 4;
+        justify-self: start;
+    }
+
+    .result-verdict {
+        grid-area: 3 / 2 / 4 / 4;
+        padding-left: 0;
+    }
+}
+
 /* ==========================================================================
    GLOBAL REDUCED MOTION
    ========================================================================== */
@@ -7489,6 +7530,10 @@ h3.services-sub,
         animation-duration: 0.01ms !important;
         animation-iteration-count: 1 !important;
         transition-duration: 0.01ms !important;
+        /* The staggered reveals (SPF steps, tree-walk rows) fill backwards,
+           so a delay alone kept a step invisible for up to 1.4s. */
+        animation-delay: 0s !important;
+        transition-delay: 0s !important;
     }
 }
 
@@ -7977,10 +8022,12 @@ h3.services-sub,
     background: rgba(239, 68, 68, 0.1);
 }
 
+/* 22px between rows: each chip's 44px hit area reaches 11px past its face,
+   so wrapped rows closer than that overlapped. */
 .recent-audits-list {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.35rem;
+    gap: 22px 0.35rem;
 }
 
 /* A long name is cut with an ellipsis inside the chip, not left to widen
@@ -7988,7 +8035,7 @@ h3.services-sub,
    reaches outside its face, is not clipped with it. */
 .recent-audits-list .tag {
     max-width: 100%;
-    min-width: 0;
+    min-width: 44px;
 }
 
 .recent-chip-label {
@@ -9217,12 +9264,21 @@ h3.services-sub,
 }
 
 .smap-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
     font-size: var(--font-xs);
     line-height: 1.2;
     padding: 0.05rem 0.35rem;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border);
     color: var(--text-secondary);
+}
+
+.smap-badge .icon {
+    width: 0.85em;
+    height: 0.85em;
+    flex-shrink: 0;
 }
 
 .smap-badge-ok {

@@ -124,3 +124,21 @@ def test_a_dkim_lookup_that_did_not_complete_says_so():
     checks[1] = {"name": "DKIM", "status": "unavailable", "unavailable_kind": "not_enumerable"}
     row = next(r for r in build_sender_requirements(checks)["rows"] if r["key"] == "dkim")
     assert row["note"].startswith("No key found under common names")
+
+
+def test_nothing_confirmed_does_not_say_it_meets_zero():
+    """All three lookups failed: "meets 0 of the 3 ... the rest could not be
+    confirmed" contradicted itself, since there was no rest."""
+    from result_transformer import build_sender_requirements
+    checks = [{"name": "SPF", "status": "unavailable"},
+              {"name": "DKIM", "status": "unavailable"},
+              {"name": "DMARC", "status": "unavailable"}]
+    req = build_sender_requirements(checks)
+    assert (req["met"], req["not_met"], req["state"]) == (0, 0, "neutral")
+    assert req["summary"] == ("None of the 3 requirements could be confirmed: "
+                              "the lookups did not complete.")
+    # One met and the rest unknown keeps the partial sentence.
+    checks[0] = {"name": "SPF", "status": "pass", "configured": True}
+    req = build_sender_requirements(checks)
+    assert req["summary"] == ("Your DNS meets 1 of the 3 requirements it can show; "
+                              "the rest could not be confirmed.")
