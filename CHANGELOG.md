@@ -10,6 +10,10 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
 ## [Unreleased]
 
 ### Changed
+- Sendermap 0.1.21 (from 0.1.19): 34 subprocessor-name proofs re-proved on
+  real subprocessor lists; 0.1.20 added `--since` to the command line only.
+
+### Changed
 - Busy (503) and rate limited (429) refusals now write an audit line,
   status "refused" with error server_busy or rate_limited, at most one per
   address and kind a minute, so a flood writes one line a minute rather than
