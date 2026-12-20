@@ -148,7 +148,7 @@ def test_manual_and_discovered_selectors_share_one_shape(discover):
     record = RECORDS[1024]
     discovered = discover(record)["found_selectors"][0]
 
-    # The shape audit_engine._run_dkim_direct builds for a manual selector.
+    # The shape audit_engine._lookup_dkim_selector builds for a manual selector.
     analysis = analyze_dkim_key_strength(record)
     manual = {
         "selector": SELECTOR,

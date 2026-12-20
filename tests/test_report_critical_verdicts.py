@@ -4,6 +4,7 @@ Each one is a case where the report stated something the data did not support.
 They are grouped here because they were found together; the fixes live in
 audit_engine, result_transformer and dkim_formatter.
 """
+import inspect
 import os
 import sys
 
@@ -130,17 +131,16 @@ def test_hoist_stubs_are_marked_as_failed_lookups():
     Without lookup_failed, _raw_check_dane cannot tell the stub's
     has_dnssec=False from a real negative answer.
     """
-    source = open(
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                     "audit_engine.py")
-    ).read()
-    marker = '"check": "DNSSEC", "domain": domain, "has_dnssec": False'
-    assert source.count(marker) == 2, "expected the two hoist failure stubs"
-    for chunk in source.split(marker)[1:]:
-        assert '"lookup_failed": True' in chunk[:400], (
+    for why in ({"timed_out": True}, {"error": "boom"}):
+        stub = audit_engine._dnssec_not_established("example.com", **why)
+        assert stub["has_dnssec"] is False and stub["has_ds"] is False
+        assert stub["lookup_failed"] is True, (
             "a DNSSEC hoist failure stub is missing lookup_failed, so DANE will "
             "read its has_dnssec=False as a fact about the domain"
         )
+    # Both hoist failure paths in run_full_audit build their stub with it.
+    source = inspect.getsource(audit_engine.run_full_audit)
+    assert source.count("_dnssec_not_established(domain, ") == 2
 
 
 # ---------------------------------------------------------------------------
