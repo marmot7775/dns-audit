@@ -68,7 +68,9 @@
 - When editing static/privacy.html body content, update the "Last updated" date in the same commit.
 
 ## Architecture
-- API: /api/audit (JSON), /api/audit/stream (SSE), /api/audit/{domain}/pdf
+- API: /api/audit (JSON), /api/audit/stream (SSE), /api/audit/{domain}/pdf,
+  /api/domain-age (RDAP registration date for the Header Decoder, rdap_age.py;
+  readable cross-origin by headers.dns-audit.com only, domain never logged)
 - Audit scopes (2026-10-25): four pills, one per question a sender asks, in
   audit_engine.PILL_SCOPES order: deliverability (Inbox readiness, the home
   page default), senders (Who sends as you), email_security (Spoofing

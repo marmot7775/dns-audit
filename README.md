@@ -127,11 +127,12 @@ GET  /api/audit/{domain}/pdf                    PDF download (appendix=0 leaves 
 GET  /api/ct?domain=example.com                 The Certificate Transparency card alone, asked again
 GET  /api/step-check?domain=example.com&host=_dmarc.example.com&type=TXT
                                                 Is one record from the plan live (one uncached lookup, nothing kept)
+GET  /api/domain-age?domain=example.com          When the domain was registered (RDAP), for the Header Decoder
 POST /api/usage                                 Usage and visit notes from the sister tools and this site's pages
 GET  /api/health                                Health check (DNS resolution, negative lookups, threads, running commit)
 ```
 
-Optional parameters on the audit and PDF endpoints: `selector`, `scope`. The audit, stream, PDF and CT endpoints share one rate limit of 10 requests per IP per minute. Step checks have their own, 30 per IP per minute, so walking a plan does not use up the audits. Usage notes are limited per IP per hour. Results are cached for 5 minutes, or 30 seconds when a lookup behind DMARC, SPF, DKIM, MX or the nameservers did not complete. `fresh=1` on the audit and stream endpoints asks for a new run; it is honoured once the cached result is 30 seconds old, and the page sends it when you run the same audit again.
+Optional parameters on the audit and PDF endpoints: `selector`, `scope`. The audit, stream, PDF and CT endpoints share one rate limit of 10 requests per IP per minute. Step checks have their own, 30 per IP per minute, so walking a plan does not use up the audits. Usage notes are limited per IP per hour, and so are domain age lookups, 60 per IP per hour. Results are cached for 5 minutes, or 30 seconds when a lookup behind DMARC, SPF, DKIM, MX or the nameservers did not complete. `fresh=1` on the audit and stream endpoints asks for a new run; it is honoured once the cached result is 30 seconds old, and the page sends it when you run the same audit again.
 
 ## Self-Hosting
 

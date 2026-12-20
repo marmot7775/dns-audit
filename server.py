@@ -6,6 +6,7 @@ GET  /api/audit/stream?domain=...    -- audit progress (SSE)
 GET  /api/audit/{domain}/pdf         -- download PDF report
 GET  /api/ct?domain=...              -- the Certificate Transparency card, asked again
 GET  /api/step-check?domain=...      -- is one change-set record live (keeps nothing)
+GET  /api/domain-age?domain=...      -- when a domain was registered (RDAP), for the Header Decoder
 POST /api/usage                      -- usage and visit notes from the sister tools and this site's pages
 GET  /api/health                     -- health check (DNS resolution, running commit)
 GET  /                               -- serve frontend
@@ -63,6 +64,7 @@ from dns_tools import _DNSSEC_NAMESERVERS, AUDIT_UPSTREAMS, normalize_domain
 import plan_records
 import step_check
 from ua_classify import is_bot, ua_summary
+import rdap_age
 try:
     from pdf_report import generate_pdf
 except ImportError:
@@ -1640,6 +1642,55 @@ def _pdf_error_response(data: dict) -> Response:
         content=message, status_code=503, media_type="text/plain",
         headers={"Retry-After": "5" if code == "server_busy" else "60"},
     )
+
+
+# The Email Header Decoder (headers.dns-audit.com) may contact only this
+# host and Cloudflare DNS, so its new-domain warning asks here for the
+# registration date. Only that page may read the answer across origins; a
+# plain GET with no custom headers needs no preflight. The domain is not
+# logged (rdap_age.py keeps it in its result cache only).
+_DOMAIN_AGE_ORIGINS = {"https://headers.dns-audit.com"}
+_DOMAIN_AGE_PER_HOUR = 60
+
+
+def _domain_age_allowed(client_ip: str) -> bool:
+    """Counted in the usage notes' table under its own key, so the minute
+    sweep the privacy page describes clears it too, and its allowance is
+    its own."""
+    now = time.time()
+    key = (client_ip, "domain-age")
+    with _usage_lock:
+        if len(_usage_hits) > _RATE_LIMIT_MAX_IPS:
+            _usage_hits.clear()
+        hits = [t for t in _usage_hits[key] if now - t < _USAGE_WINDOW]
+        if len(hits) >= _DOMAIN_AGE_PER_HOUR:
+            _usage_hits[key] = hits
+            return False
+        hits.append(now)
+        _usage_hits[key] = hits
+        return True
+
+
+@app.get("/api/domain-age", tags=["System"])
+async def domain_age(request: Request, domain: str = Query(..., description="Domain whose registration date to read from RDAP")):
+    """When the registered domain above `domain` was registered.
+
+    Answers {"domain", "registered", "status"}: registered is YYYY-MM-DD
+    with status "ok", or null with status "unavailable" when RDAP gave no
+    clean date. 400 for a name that is not a domain, 429 past 60 an hour.
+    """
+    origin = request.headers.get("Origin", "")
+    cors = {"Access-Control-Allow-Origin": origin, "Vary": "Origin"} if origin in _DOMAIN_AGE_ORIGINS else {"Vary": "Origin"}
+    if not _domain_age_allowed(_get_client_ip(request)):
+        return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded."},
+                            headers={**cors, "Retry-After": "3600"})
+    try:
+        domain = _validate_domain(domain)
+    except HTTPException as e:
+        return JSONResponse(status_code=e.status_code, content={"detail": e.detail}, headers=cors)
+    # Bounded by two fetches of FETCH_TIMEOUT each, plus a daily bootstrap fetch.
+    result = await anyio.to_thread.run_sync(rdap_age.lookup, domain)
+    return JSONResponse(content=result, headers={**cors, "Cache-Control": "public, max-age=3600"})
 
 
 @app.get("/api/audit/{domain}/pdf", tags=["Audit"])
