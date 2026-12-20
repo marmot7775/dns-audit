@@ -700,6 +700,9 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
     protected_count = sum(1 for v in vectors if v.get("status") == "protected")
     exposed_count = sum(1 for v in vectors if v.get("status") == "exposed")
     partial_count = sum(1 for v in vectors if v.get("status") == "partial")
+    # The vector the headline is about: mail that fakes the domain itself.
+    _direct_protected = not any(v.get("name") == "Direct Domain Spoofing"
+                                and v.get("status") != "protected" for v in vectors)
 
     # A red DMARC, SPF or DKIM card is a broken record. The vector count reads
     # only the DMARC policy, so gitlab.com (p=reject, SPF at 13 lookups and a
@@ -1009,8 +1012,13 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
         spoof_label, spoof_color = "Not assessed", "neutral"
     elif _vector_total and protected_count == _vector_total:
         spoof_label, spoof_color = "Full", "green"
-    elif protected_count == _vector_total - 1 and _vector_total > 1:
+    elif (protected_count == _vector_total - 1 and _vector_total > 1
+          and _direct_protected):
         spoof_label, spoof_color = "Strong", "green"
+    elif protected_count >= 1 and not _direct_protected:
+        # p=none (or anything short of protecting the domain itself) leaves
+        # direct spoofing open, whatever sp and np cover.
+        spoof_label, spoof_color = "Partial", "amber"
     elif protected_count >= 1 and partial_count:
         spoof_label, spoof_color = "Partial", "amber"
     elif protected_count >= 1:
@@ -1776,7 +1784,8 @@ def _attach_plan_records(items: List[Dict], check_map: Dict[str, Dict], domain: 
                 recs.append(R("replace", "TXT", _host, _exact, enforcing=True,
                               note=staged["condition"],
                               edit={"kind": "dmarc", "base": _cur_dmarc,
-                                    "set": {"p": staged["set_p"]}, "remove": []}))
+                                    "set": {"p": staged["set_p"]},
+                                    "remove": staged_path.tags_removed(_cur_dmarc)}))
             else:
                 recs.append(R("replace", "TXT", _host, enforcing=True, value_from=(
                     "Your DMARC reports. Change p=none to p=quarantine once they show every "
@@ -1810,10 +1819,23 @@ def _attach_plan_records(items: List[Dict], check_map: Dict[str, Dict], domain: 
                     spf["record"], _open[0].get("term") if _open else None)
                 for _o in _open[1:]:
                     fixed = fixed and plan_records.spf_close(fixed, _o.get("term"))
+            # Senders this audit detected and the record does not name keep
+            # passing once +all is gone, so they go in ahead of the all.
+            _keep = [i for i in spf.get("detected_includes") or []
+                     if fixed and i.lower() not in fixed.lower().split()]
+            if fixed and _keep:
+                _t = fixed.split()
+                _at = next((k for k, t in enumerate(_t) if plan_records._is_all(t)), len(_t))
+                fixed = " ".join(_t[:_at] + _keep + _t[_at:])
             if fixed:
-                recs.append(R("replace", "TXT", domain, fixed, note=(
-                    "Before you publish, check every service that sends as you is in the "
-                    "record: mail from a server it does not list will fail SPF.")))
+                _named = spf.get("detected_senders") or []
+                _note = ("Before you publish, check every service that sends as you is in the "
+                         "record: mail from a server it does not list will fail SPF.")
+                if _keep and _named:
+                    _note = (f"This record adds {' '.join(_keep)} for "
+                             f"{', '.join(_named)}, which this audit found sending as you. "
+                             + _note)
+                recs.append(R("replace", "TXT", domain, fixed, note=_note))
             else:
                 recs.append(R("replace", "TXT", domain, value_from=(
                     "You: no exact record can be offered, because taking out what opens "
@@ -1826,7 +1848,13 @@ def _attach_plan_records(items: List[Dict], check_map: Dict[str, Dict], domain: 
                 "each service you no longer use, or ask a sender for a narrower include. "
                 "The value depends on which services you keep.")))
         elif kind == "card_fix" and proto == "SPF" and spf.get("record"):
-            if re.search(r"(^|\s)\?all\b", spf["record"], re.I):
+            if spf.get("suggested_record"):
+                # The card's own suggestion: the detected senders added and
+                # the ending fixed, in one record.
+                recs.append(R("replace", "TXT", domain, spf["suggested_record"], note=(
+                    "The record the SPF card suggests: your published terms, the "
+                    "services this audit found sending as you, and ~all at the end.")))
+            elif plan_records._first_all(spf["record"]) == "?all":
                 recs.append(R("replace", "TXT", domain,
                               plan_records.spf_replace_all(spf["record"], "~"), note=(
                                   "?all tells receivers nothing. ~all marks mail from servers "
@@ -1983,10 +2011,14 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
     _dmarc_broken_row = None
     # An invalid sp= or np= beside a valid rua: receivers treat the record as
     # p=none, and the only row was a low one with no record (#351).
-    if (dmarc.get("pill_label") == "Recovery" and dmarc.get("status") == "warn"
-            and dmarc.get("record") and domain):
+    # A subdomain inheriting the record gets the same row, aimed at the
+    # parent by the inherited block below (#463). Only sp applies to a name
+    # that exists, so np is left to the organizational audit.
+    _inh_sp = bool(dmarc.get("inherited_from") and dmarc.get("status") == "warn")
+    if ((dmarc.get("pill_label") == "Recovery" and dmarc.get("status") == "warn") or _inh_sp) \
+            and dmarc.get("record") and domain:
         _rec_tags = _parse_record_tags(dmarc["record"])
-        _bad = [t for t in ("sp", "np") if t in _rec_tags
+        _bad = [t for t in (("sp",) if _inh_sp else ("sp", "np")) if t in _rec_tags
                 and _rec_tags[t].lower() not in ("none", "quarantine", "reject")]
         if _bad and _rec_tags.get("p", "").lower() in ("none", "quarantine", "reject"):
             _names = " and ".join(f"{t}={_rec_tags[t]}" for t in _bad)
@@ -2731,8 +2763,16 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
         # change is made here, not at the parent (#354).
         _own_rows = [i for i in items if i.get("_kind") == "dmarc_multi"]
         _dmarc_rows = [i for i in items if i["protocol"] == "DMARC" and i not in _own_rows]
+        # A gap in the parent's record that grades this card amber keeps
+        # its row even under reject: missing reporting (#455), reports an
+        # outside destination has not authorized (#454).
+        _fault_rows = [i for i in _dmarc_rows
+                       if i["action"] == "Add aggregate reporting (rua=)"
+                       or i.get("_kind") == "dmarc_unauth"]
         if _dmarc_rows and dmarc.get("effective_policy") == "reject":
-            items = [i for i in items if i["protocol"] != "DMARC" or i in _own_rows]
+            items = [i for i in items if i["protocol"] != "DMARC" or i in _own_rows
+                     or i in _fault_rows]
+            _dmarc_rows = [i for i in _fault_rows if i.get("_kind") != "dmarc_unauth"]
             items.append({"priority": "low", "protocol": "DMARC",
                           "action": f"The policy is inherited from {_inh_from}, and changes are made there",
                           "plain_head": (f"Your policy comes from {_inh_from}, and it already asks "
@@ -2740,17 +2780,36 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
                           "who": WHO_DNS_HOST,
                           "impact": "",
                           "what_note": f"This name already gets reject from the record at {_parent_host}."})
-        else:
-            for i in _dmarc_rows:
-                i["host"] = _parent_host
-                _inh_note = (f"This record is at {_inh_from}, the organizational domain, "
-                             f"so the change is made there. It applies to every subdomain "
-                             f"that inherits it.")
-                # A row's own note (the rua row's address) is kept after it.
-                i["host_note"] = (f"{_inh_note} {i['host_note']}" if i.get("host_note")
-                                  else _inh_note)
-                if not i.get("record"):
-                    i["what_note"] = i["host_note"]
+        # Rows about the parent's record are published at the parent.
+        for i in [r for r in _dmarc_rows if r.get("_kind") != "dmarc_unauth"]:
+            i["host"] = _parent_host
+            _inh_note = (f"This record is at {_inh_from}, the organizational domain, "
+                         f"so the change is made there. It applies to every subdomain "
+                         f"that inherits it.")
+            # A row's own note (the rua row's address) is kept after it.
+            i["host_note"] = (f"{_inh_note} {i['host_note']}" if i.get("host_note")
+                              else _inh_note)
+            if not i.get("record"):
+                i["what_note"] = i["host_note"]
+
+    # An rua that names no mailbox is not carried into any proposed record:
+    # "rua=mailto:" is invalid under the RFC 9989 ABNF and receives nothing.
+    # Each record gets the same placeholder the reporting row uses (#456).
+    _rua_home = _inh_from or domain
+    for i in items:
+        if i["protocol"] != "DMARC" or not i.get("record"):
+            continue
+        _rec_rua = _parse_record_tags(i["record"]).get("rua")
+        if _rec_rua is not None and not _rua_has_mailbox(_rec_rua) and _rua_home:
+            _ph = f"mailto:{plan_records.RUA_PLACEHOLDER}@{_rua_home}"
+            i["record"] = _edit_dmarc_record(i["record"], {"rua": _ph}) or i["record"]
+            if i.get("_dmarc_edit") is not None:
+                i["_dmarc_edit"] = {**i["_dmarc_edit"],
+                                    "set": {**(i["_dmarc_edit"].get("set") or {}), "rua": _ph}}
+            _ph_note = (f"Replace {plan_records.RUA_PLACEHOLDER} with the mailbox or report "
+                        "service that should receive the reports.")
+            if _ph_note not in (i.get("host_note") or ""):
+                i["host_note"] = f"{i['host_note']} {_ph_note}" if i.get("host_note") else _ph_note
 
     # A record that keeps pct below 100 says so beside it, under the record
     # where the host note goes on the web and in the PDF.
@@ -3621,9 +3680,28 @@ def _build_dmarcbis_card_data(readiness: Optional[Dict], record: Optional[str]) 
     # Build suggested record + changes list
     changes = []
     new_record_tags = dict(tags)
+    _words = ("none", "quarantine", "reject")
+    # The next edit at the same policy keeps no invalid policy word, the way
+    # plan_records.dmarc_repair drops them, and derives nothing from one.
+    for _t in ("sp", "np"):
+        _v = new_record_tags.get(_t)
+        if _v is not None and _v.lower() not in _words:
+            new_record_tags.pop(_t)
+            changes.append({
+                "type": "removed", "tag": _t,
+                "reason": (f"Removed {_t}={_v}: it is not a policy word, so receivers "
+                           f"ignore it (RFC 9989 section 4.7)."),
+                "source": "rfc9989", "spec_reference": "RFC 9989 section 4.7",
+            })
+    _p_valid = (new_record_tags.get("p") or "").lower() in _words
 
     for dep in deprecated:
         tag_name = dep["tag"]
+        if (tag_name == "pct" and (new_record_tags.get("pct") or "100").strip() != "100"):
+            # pct below 100 is still honoured by RFC 7489 receivers, so
+            # dropping it raises enforcement there, which is not "same
+            # policy". _edit_dmarc_record keeps it for the same reason.
+            continue
         if tag_name in new_record_tags:
             val = new_record_tags.pop(tag_name)
             source = dep.get("source", "editorial")
@@ -3647,7 +3725,7 @@ def _build_dmarcbis_card_data(readiness: Optional[Dict], record: Optional[str]) 
                 "spec_reference": spec_ref,
             })
 
-    if not np_info.get("present"):
+    if not np_info.get("present") and _p_valid and "np" not in new_record_tags:
         np_src_tag = "sp" if "sp" in new_record_tags else "p"
         np_value = new_record_tags.get(np_src_tag, "none")
         new_record_tags["np"] = np_value
@@ -3673,7 +3751,8 @@ def _build_dmarcbis_card_data(readiness: Optional[Dict], record: Optional[str]) 
         if t not in tag_order:
             parts.append(f"{t}={v}")
 
-    suggested_record = "; ".join(parts) if changes else None
+    # An invalid p= is a decision this panel cannot make for the owner.
+    suggested_record = "; ".join(parts) if changes and _p_valid else None
 
     # The score grades only what can fail. An info row is advice the row's
     # own note calls optional (np, psd), so counting it as a miss scored a
@@ -4076,6 +4155,16 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
         if status == "pass" and inherited_policy in ("reject", "quarantine") and (
                 _parent.get("t") == "y" or _pct_below_100(_parent.get("pct"))):
             status = "warn"
+        # DMARC without a usable rua is amber at the organizational domain,
+        # and the record that applies here is the same one (#455).
+        _inherited_no_reports = (not is_no_mail and raw.get("inherited_record")
+                                 and not _rua_has_mailbox(_parent.get("rua")))
+        if status == "pass" and _inherited_no_reports and not _p_none_for_delivery:
+            status = "warn"
+        # Its reports go to a destination that has not authorized the
+        # parent's reports: amber, as at the parent (#454).
+        if status == "pass" and aggregate_dropped:
+            status = "warn"
         if inherited_policy in ("reject", "quarantine") and _parent.get("t") == "y":
             verdict = (f"Inherited: {inherited_policy} with t=y (from {inherited_source}, "
                        + ("RFC 9989 receivers quarantine instead)" if inherited_policy == "reject"
@@ -4410,6 +4499,26 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
         if tw.get("org_domain"):
             details.append({"type": "info", "text": f"Organizational domain: {tw['org_domain']}"})
 
+        _inh_rua = _inherited_record_tags(raw.get("inherited_record")).get("rua")
+        _inh_dests = [d for d in raw.get("report_destinations") or [] if d.get("type") == "rua"]
+        _unauth_reports = [
+            {"address": d["address"], "domain": d["domain"],
+             "auth_host": f"{inherited_source}._report._dmarc.{d['domain']}"}
+            for d in raw.get("report_destinations") or []
+            if d.get("authorized") is False
+        ]
+        if is_no_mail:
+            pass
+        elif not _rua_has_mailbox(_inh_rua):
+            details.append({"type": "warning",
+                            "text": f"No usable aggregate reporting (rua) in the record at {inherited_source}"})
+        elif any(d.get("authorized") is False for d in _inh_dests):
+            _bad = [d for d in _inh_dests if d.get("authorized") is False]
+            details.append({"type": "warning",
+                            "text": (f"Aggregate reporting (rua): {len(_bad)} destination"
+                                     f"{'s' if len(_bad) != 1 else ''} not authorized for "
+                                     f"{inherited_source} (reports silently dropped)")})
+
     elif record:
         if raw.get("policy_recovery_applied"):
             details.append({
@@ -4438,7 +4547,10 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
             for d in (report_dests or [])
             if d.get("authorized") is False
         ]
-        if report_dests and raw.get("rua"):
+        if raw.get("rua") and raw.get("rua_usable") is False:
+            details.append({"type": "warning",
+                            "text": "Aggregate reporting (rua) names no mailbox, so no report can arrive"})
+        elif report_dests and raw.get("rua"):
             rua_dests = [d for d in report_dests if d["type"] == "rua"]
             unauthorized = [d for d in rua_dests if d.get("authorized") is False]
             if unauthorized:
@@ -4650,8 +4762,20 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
                 k, _, v = part.partition("=")
                 _parsed.setdefault(k.strip().lower(), v.strip())
         _pol = _parsed.get("p", "").lower()
+        # An rua that names no mailbox reports nothing, so every reading
+        # below treats it as absent: the "No aggregate reporting" warning,
+        # its plan row and the health verdict (#456, #457).
+        _rua_dead = "rua" in _parsed and not _rua_has_mailbox(_parsed["rua"])
+        if _rua_dead:
+            _parsed = {k: v for k, v in _parsed.items() if k != "rua"}
         config_warnings = _detect_dangerous_combinations(
             _parsed, _pol, is_no_mail=is_no_mail, domain=raw.get("domain", ""))
+        if _rua_dead:
+            for w in config_warnings:
+                if w.get("title") == "No aggregate reporting":
+                    w["text"] = ("The rua tag names no mailbox (mailto: followed by an "
+                                 "address), so no aggregate report can arrive. "
+                                 + w["text"].split(". ", 1)[-1])
         # At an enforcing policy the explanation and one detail already say rua
         # is missing. The warning stays in the list, because the health verdict,
         # the roadmap and the summary read it, but it is not printed again.
@@ -4660,6 +4784,28 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
                 if w.get("title") == "No aggregate reporting":
                     w["hidden"] = True
         health = _calculate_dmarcbis_health(_parsed, _pol, config_warnings)
+        # "Ready" is for a record with nothing left to fix. Never beside a
+        # card that fails, a record receivers read as p=none by policy
+        # recovery, an sp or np that is not a policy word, or characters
+        # between tags that RFC 9989 section 4.8 does not allow (#457).
+        _not_ready = []
+        if status == "fail":
+            _not_ready.append("The DMARC card fails")
+        if raw.get("policy_recovery_applied") and not inherited:
+            _not_ready.append("Policy recovery applied")
+        for _t in ("sp", "np"):
+            if _t in _parsed and _parsed[_t].lower() not in ("none", "quarantine", "reject"):
+                _not_ready.append(f"{_t}={_parsed[_t]} is not a policy")
+        if any(not (" " <= c <= "~" or c == "\t") for c in breakdown_record):
+            _not_ready.append("Characters receivers cannot parse")
+        if _not_ready and health.get("status") in ("ready", "compatible"):
+            health = {
+                "status": "attention",
+                "label": "Needs Attention",
+                "color": "amber",
+                "summary": f"This record needs a fix first: {_not_ready[0].lower()}.",
+                "reasons": _not_ready,
+            }
         _domain = raw.get("domain", "")
         # An inherited record lives at the organizational domain, so every
         # edit to it is published there. Built for the subdomain's name, the
@@ -5102,10 +5248,10 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
     vectors.append(v3)
 
     # ── Vector 4: Reporting Intelligence Leakage ────────────
-    if raw.get("rua_usable") is False:
+    if raw.get("rua_usable") is False or (rua and not _rua_has_mailbox(rua)):
         # rua with no mailbox in it ("rua=mailto:") is no reporting (#361).
         rua = None
-    report_dests = raw.get("report_destinations", [])
+    report_dests = raw.get("report_destinations") or []
     has_unauthorized = any(d.get("authorized") is False for d in report_dests)
 
     if not rua and is_no_mail:
@@ -5124,8 +5270,10 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
             "summary": "No reporting configured, so you cannot see who sends as this domain.",
             "detail": "Without an rua= address, receivers send no aggregate reports, so you cannot see which servers send as your domain or whether they pass authentication.",
         }
-    elif raw.get("report_auth_indeterminate"):
-        # Not "protected". Nothing verified these destinations, and the green
+    elif raw.get("report_auth_indeterminate") or (
+            raw.get("report_destinations") is None and not raw.get("record")):
+        # Not "protected". An inherited record whose destinations were not
+        # checked is not verified either (#454). Nothing verified these destinations, and the green
         # card said "Reports go to authorized destinations" on the strength
         # of a check that never ran.
         v4 = {
@@ -5720,6 +5868,14 @@ def _entry(tag: str, value, is_default: bool, is_absent: bool,
 # ============================================================
 # Dangerous Combination Detection (Prompt 2)
 # ============================================================
+
+def _rua_has_mailbox(rua: Optional[str]) -> bool:
+    """True when rua names at least one mailbox receivers can send to: a
+    mailto: URI with an address (RFC 9989 section 4.7). rua=mailto:, a bare
+    address and an https URI receive no aggregate report."""
+    return any(re.match(r"(?i)mailto:[^@\s]+@[^@\s!]+\.[^@\s!]+", u.strip())
+               for u in (rua or "").split(","))
+
 
 def _detect_dangerous_combinations(tags: Dict[str, str], policy: str, is_no_mail: bool = False,
                                    domain: str = "") -> List[Dict]:
@@ -7320,7 +7476,9 @@ def _build_spf_deep_analysis(raw: Dict) -> Optional[Dict]:
             mech_type = "ptr"
             cost = 1
             has_ptr = True
-        elif part.lower() in ("-all", "~all", "+all", "?all"):
+        elif p_lower == "all":
+            # A bare all carries the default qualifier + (RFC 7208 section
+            # 4.6.2), so it is +all.
             all_mechanism = part
             continue
         else:
@@ -7337,10 +7495,17 @@ def _build_spf_deep_analysis(raw: Dict) -> Optional[Dict]:
     # All-mechanism analysis
     all_explanation = ""
     all_severity = "info"
+    _all_norm = None
     if all_mechanism:
-        all_explanation = _ALL_EXPLANATIONS.get(all_mechanism.lower(),
+        _all_norm = all_mechanism.lower()
+        if _all_norm == "all":
+            _all_norm = "+all"
+        all_explanation = _ALL_EXPLANATIONS.get(_all_norm,
                                                  f"Unknown all mechanism: {all_mechanism}")
-        if all_mechanism.lower() == "+all":
+        if all_mechanism.lower() == "all":
+            all_explanation = ("A bare all has the default qualifier +, so it is +all. "
+                               + all_explanation)
+        if _all_norm == "+all":
             all_severity = "critical"
     elif any(m["type"] == "redirect" for m in mechanisms):
         # RFC 7208 section 6.1: with no all mechanism, redirect= hands the
@@ -7366,11 +7531,12 @@ def _build_spf_deep_analysis(raw: Dict) -> Optional[Dict]:
             "text": "The ptr mechanism is deprecated in RFC 7208. Slow, unreliable, stresses DNS infrastructure. Replace with explicit ip4: or ip6: mechanisms.",
         })
 
-    if all_mechanism and all_mechanism.lower() == "+all":
+    if _all_norm == "+all":
         misconfigs.append({
             "level": "critical",
             "title": "Open SPF (+all)",
-            "text": "+all authorizes every server on the internet to send as your domain, so SPF passes for anyone.",
+            "text": ("A bare all means +all. " if all_mechanism.lower() == "all" else "")
+            + "+all authorizes every server on the internet to send as your domain, so SPF passes for anyone.",
         })
 
     # Check for broad IP ranges

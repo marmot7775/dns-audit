@@ -486,9 +486,14 @@ def version_tag_deviations(record: str, value: str, *,
 
 
 def is_dmarc_version_tag(record: str) -> bool:
-    """RFC 9989 section 5.4: case sensitive DMARC1, *WSP around the equals."""
-    return matches_version_tag(record, "DMARC1",
-                               allow_whitespace=True, case_sensitive=True)
+    """RFC 9989 section 4.8: case sensitive DMARC1, *WSP around the equals.
+
+    The tag name is the ABNF literal "v", which RFC 5234 section 2.3 makes
+    case insensitive, so V=DMARC1 is a DMARC record. Only the value carries
+    %s. MTA-STS and TLS-RPT spell their whole version tag in %x codes, so
+    their v stays lower case.
+    """
+    return re.match(rf"^[vV]{_TAG_GAP}={_TAG_GAP}DMARC1\b", (record or "").strip()) is not None
 
 
 def is_bimi_version_tag(record: str) -> bool:
@@ -507,9 +512,11 @@ def is_spf_record(record: str) -> bool:
     """RFC 7208 section 4.5: exactly "v=spf1", then a space or the end.
 
     Case insensitive, since RFC 7208 writes the version as a plain literal.
-    A prefix match accepted "v=spf10 ..." as SPF.
+    A prefix match accepted "v=spf10 ..." as SPF. Read on the published text,
+    never stripped: a leading space or a tab after the version makes
+    receivers discard the record (pyspf matches ``^v=spf1$|^v=spf1 ``).
     """
-    return re.match(r"v=spf1(?:\s|$)", (record or "").strip(), re.IGNORECASE) is not None
+    return re.match(r"v=spf1(?: |$)", record or "", re.IGNORECASE) is not None
 
 
 def mta_sts_version_deviations(record: str) -> Optional[List[str]]:
