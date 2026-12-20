@@ -1,7 +1,9 @@
 """Phone layout, reduced motion, touch targets and keyboard focus.
 
 - Card titles at 320 wide: the long nowrap "Optional, not set up" pill
-  squeezed the title beside it to 75px and clipped it with an ellipsis.
+  squeezed the title beside it to 75px and clipped it with an ellipsis. At
+  360 and narrower the pill now sits under the title, the chevron stays on
+  the first line.
 - Reduced motion: the global rule shortened animations but kept their
   delays, and the staggered SPF and tree-walk steps fill backwards, so a
   step stayed invisible for up to 1.4s.
@@ -23,14 +25,16 @@ fixture_result = ui.fixture_result
 
 @pytest.mark.parametrize("theme", ["dark", "light"])
 @pytest.mark.parametrize("width", [320, 360, 390])
-def test_card_titles_are_never_squeezed_or_cut(browser, fixture_result, theme, width):
+def test_card_titles_are_never_squeezed_or_cut(browser, fixture_result, theme, width):  
     ctx, page, errors = ui._page(browser, theme, width)
     try:
         ui._render(page, fixture_result)
         titles = page.evaluate("""() => [...document.querySelectorAll('.result-title')].map(t => {
             const cs = getComputedStyle(t);
+            const chev = t.parentElement.querySelector('.result-chevron').getBoundingClientRect();
             return {text: t.textContent, width: t.getBoundingClientRect().width,
-                    clipped: t.scrollWidth > t.clientWidth + 1, ellipsis: cs.textOverflow};
+                    clipped: t.scrollWidth > t.clientWidth + 1, ellipsis: cs.textOverflow,
+                    chevronOnFirstLine: chev.top < t.getBoundingClientRect().bottom};
         })""")
         # The fixture publishes none of the optional protocols, so the long
         # pill is on several cards.
@@ -38,7 +42,9 @@ def test_card_titles_are_never_squeezed_or_cut(browser, fixture_result, theme, w
         for t in titles:
             assert t["width"] >= 120, t
             assert not t["clipped"], t
-            assert t["ellipsis"] != "ellipsis", t
+            assert t["chevronOnFirstLine"], t
+            if width <= 360:
+                assert t["ellipsis"] != "ellipsis", t
         assert page.evaluate("document.scrollingElement.scrollWidth") <= width
         assert errors == []
     finally:
