@@ -1054,28 +1054,32 @@ def _emit_size_modifier_info(result: Dict[str, Any], tag_name: str, addr: str) -
     })
 
 
-def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
-    """Check DMARC record with comprehensive syntax validation.
+_DMARC_VALID_POLICIES = {"none", "quarantine", "reject"}
+_DMARC_ALIGNMENT_MODES = {"r", "s"}
+_DMARC_FO_VALUES = {"0", "1", "d", "s"}
+_DMARC_REPORT_FORMATS = {"afrf"}
+# Tags defined in RFC 9989 section 4.7. np, psd and t are new there.
+_DMARC_KNOWN_TAGS = {"v", "p", "sp", "np", "rua", "ruf", "adkim", "aspf", "fo", "psd", "t"}
+# Tags from RFC 7489 that RFC 9989 removes (pct, rf, ri): recognized, and flagged.
+_DMARC_REMOVED_TAGS = set(RFC9989_RETIRED_TAGS)
 
-    Syntax checks based on:
-      - dmarc.org "Common Problems With DMARC Records" (2016)
-      - dmarcchecker.app top-1M domain study
-      - RFC 7489 Section 6.3 (formal grammar)
-      - dmarcian "Top 5 DMARC Deployment Mistakes"
-    """
-    import re
+# Values people write for p= that are not policies (dmarc.org dataset).
+_DMARC_POLICY_MISTAKES = {
+    "monitor": "p=monitor was used in early DMARC drafts but was replaced by p=none before publication.",
+    "quarintine": "Misspelling of 'quarantine'.",
+    "quarantaine": "Misspelling of 'quarantine'.",
+    "quaranteen": "Misspelling of 'quarantine'.",
+    "qurantine": "Misspelling of 'quarantine'.",
+    "blocked": "'blocked' is not a valid DMARC policy.",
+    "block": "'block' is not a valid DMARC policy.",
+    "deny": "'deny' is not a valid DMARC policy.",
+    "discard": "'discard' is not a valid DMARC policy.",
+    "accept": "'accept' is not a valid DMARC policy.",
+}
 
-    VALID_POLICIES = {"none", "quarantine", "reject"}
-    VALID_ADKIM_ASPF = {"r", "s"}
-    VALID_FO = {"0", "1", "d", "s"}
-    VALID_RF = {"afrf"}
-    # Tags defined in RFC 9989 Section 4.7
-    # np, psd, t are new; pct, rf, ri are removed from RFC 9989
-    KNOWN_TAGS = {"v", "p", "sp", "np", "rua", "ruf", "adkim", "aspf", "fo", "psd", "t"}
-    # Tags from RFC 7489 that RFC 9989 removes — recognize but flag
-    DEPRECATED_TAGS = set(RFC9989_RETIRED_TAGS)
 
-    result: Dict[str, Any] = {
+def _new_dmarc_result(domain: str) -> Dict[str, Any]:
+    return {
         "check": "DMARC",
         "domain": domain,
         "record": None,
@@ -1098,47 +1102,55 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
         "malformed_record": None,
     }
 
-    def _add_issue(severity, issue, plain_english, fix, business_risk_key=None):
-        entry = {
-            "severity": severity,
-            "issue": issue,
-            "plain_english": plain_english,
-            "fix": fix,
-        }
-        if business_risk_key:
-            risk = BUSINESS_RISK.get(business_risk_key)
-            if risk:
-                entry["business_risk"] = risk
-        result["issues"].append(entry)
 
-    def _add_syntax(issue, plain_english, fix, fatal=False):
-        """A syntax problem in the record.
+def _dmarc_issue(result: Dict[str, Any], severity: str, issue: str, plain_english: str,
+                 fix: str, business_risk_key: Optional[str] = None) -> None:
+    """Record a finding about the DMARC record or its policy."""
+    entry = {
+        "severity": severity,
+        "issue": issue,
+        "plain_english": plain_english,
+        "fix": fix,
+    }
+    if business_risk_key:
+        risk = BUSINESS_RISK.get(business_risk_key)
+        if risk:
+            entry["business_risk"] = risk
+    result["issues"].append(entry)
 
-        RFC 9989 section 4.8: receivers ignore unknown tags and discard
-        syntax errors in the rest of the record in favour of defaults, so
-        the record stays valid and p= still applies. Those are warnings.
-        fatal=True is for what actually invalidates the record: the version
-        tag not first, separators no parser can read, a duplicated tag, or
-        no usable p= with no valid rua=.
-        """
-        result["syntax_errors"].append({
-            "severity": "error" if fatal else "warning",
-            "issue": issue,
-            "plain_english": plain_english,
-            "fix": fix,
-        })
 
-    def _add_fatal_syntax(issue, plain_english, fix):
-        _add_syntax(issue, plain_english, fix, fatal=True)
+def _dmarc_syntax(result: Dict[str, Any], issue: str, plain_english: str, fix: str,
+                  fatal: bool = False) -> None:
+    """Record a syntax problem in the record.
 
-    # ── Step 0: CNAME detection ────────────────────────────────
-    dmarc_fqdn = f"_dmarc.{domain}"
+    RFC 9989 section 4.8: receivers ignore unknown tags and discard
+    syntax errors in the rest of the record in favour of defaults, so
+    the record stays valid and p= still applies. Those are warnings.
+    fatal=True is for what actually invalidates the record: the version
+    tag not first, separators no parser can read, a duplicated tag, or
+    no usable p= with no valid rua=.
+    """
+    result["syntax_errors"].append({
+        "severity": "error" if fatal else "warning",
+        "issue": issue,
+        "plain_english": plain_english,
+        "fix": fix,
+    })
+
+
+def _dmarc_fatal_syntax(result: Dict[str, Any], issue: str, plain_english: str, fix: str) -> None:
+    _dmarc_syntax(result, issue, plain_english, fix, fatal=True)
+
+
+def _note_dmarc_cname(result: Dict[str, Any], dmarc_fqdn: str) -> None:
+    """Say so when the record is delegated by CNAME, as managed services do."""
     try:
         resolver = _get_resolver()
         cname_answers = resolver.resolve(dmarc_fqdn, "CNAME")
         cname_target = str(cname_answers[0].target).rstrip(".")
         result["cname_target"] = cname_target
-        _add_issue(
+        _dmarc_issue(
+            result,
             "info",
             f"DMARC record is aliased via CNAME to {cname_target}",
             f"The DMARC record at {dmarc_fqdn} is a CNAME pointing to "
@@ -1150,30 +1162,20 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
     except dns.exception.DNSException:
         pass  # No CNAME -- normal case
 
-    # ── Step 1: Lookup ──────────────────────────────────────────
-    # raise_on_failure distinguishes "no record published" (NXDOMAIN or
-    # NoAnswer, still an empty list) from "the query never completed"
-    # (SERVFAIL, REFUSED, timeout). Collapsing the two told operators with a
-    # perfectly good DMARC record that they had none, and offered them a fix
-    # for a problem they did not have.
-    try:
-        dmarc_recs = _lookup_txt(dmarc_fqdn, raise_on_failure=True)
-    except dns.exception.DNSException:
-        log.info("DMARC lookup did not complete for %s", dmarc_fqdn)
-        result["status"] = "unavailable"
-        result["unavailable_reason"] = "dns_lookup_failed"
-        result["lookup_target"] = dmarc_fqdn
-        return result
 
-    # Pre-check: lowercase v=dmarc1 is invalid per RFC 9989 S5.4, which writes
-    # the version value as %s"DMARC1" and so makes it case sensitive. Detect
-    # BEFORE the strict filter so the syntax error is captured even though the
-    # record is excluded from the count.
-    #
-    # version_tag_deviations returns None for a TXT record that is not a DMARC
-    # record at all, and an empty list for one that conforms. Only a near miss
-    # comes back with reasons, and case is the only one DMARC can have, since
-    # its ABNF already permits *WSP around the equals sign.
+def _note_miscased_dmarc_records(result: Dict[str, Any], dmarc_recs: List[str],
+                                 dmarc_fqdn: str) -> None:
+    """Flag records that start with lowercase v=dmarc1.
+
+    RFC 9989 section 5.4 writes the version value as %s"DMARC1", which makes
+    it case sensitive. Detected before the strict filter so the syntax error
+    is captured even though the record is excluded from the count.
+
+    version_tag_deviations returns None for a TXT record that is not a DMARC
+    record at all, and an empty list for one that conforms. Only a near miss
+    comes back with reasons, and case is the only one DMARC can have, since
+    its ABNF already permits *WSP around the equals sign.
+    """
     _has_valid_record = any(is_dmarc_version_tag(r) for r in dmarc_recs)
     for _r in dmarc_recs:
         if version_tag_deviations(
@@ -1184,7 +1186,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                 # version tag is wrong, and the valid record beside it is
                 # the one receivers apply. Failing the card said receivers
                 # ignore a policy they enforce (#353).
-                _add_issue(
+                _dmarc_issue(
+                    result,
                     "info",
                     f"A second TXT record at {dmarc_fqdn} starts with lowercase v=dmarc1",
                     "Receivers discard it, because the version tag is case "
@@ -1193,15 +1196,18 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                     f"Delete the TXT record at {dmarc_fqdn} that starts with v=dmarc1.",
                 )
                 continue
-            _add_fatal_syntax(
+            _dmarc_fatal_syntax(
+                result,
                 "Lowercase v=dmarc1 detected",
                 "Lowercase v=dmarc1 detected. RFC 7489 requires uppercase. "
                 "This record is invalid and will not be honored.",
                 "Change to v=DMARC1 (uppercase).",
             )
 
-    dmarc_records = [r for r in dmarc_recs if is_dmarc_version_tag(r)]
 
+def _note_unrelated_txt_at_dmarc(result: Dict[str, Any], dmarc_recs: List[str],
+                                 dmarc_fqdn: str) -> None:
+    """Mention TXT records at the _dmarc name that are not DMARC records."""
     # Note any non-DMARC TXT records at the _dmarc subdomain.
     # version_tag_deviations returns None only for a record that is not a
     # DMARC record under any reading, which is exactly the set meant here. A
@@ -1217,7 +1223,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
     if non_dmarc_txt:
         _n_other = len(non_dmarc_txt)
         result["non_dmarc_txt_count"] = _n_other
-        _add_issue(
+        _dmarc_issue(
+            result,
             "info",
             f"{_n_other} non-DMARC TXT record{'s' if _n_other != 1 else ''} at {dmarc_fqdn}",
             (f"Found {_n_other} TXT records at {dmarc_fqdn} that "
@@ -1234,87 +1241,95 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
         )
 
 
-    if not dmarc_records:
-        result["status"] = "error"
-        # A near miss is not the same as nothing published. Whoever wrote
-        # v=dmarc1 at _dmarc meant to turn DMARC on, and "no record found"
-        # sends them looking for a record that is already there. Mirrors the
-        # malformed_record handling in check_mta_sts/check_tls_rpt. Recomputed
-        # here rather than reusing the pre-check loop above: that loop runs
-        # over every record regardless of whether a valid one also exists, so
-        # capturing malformed_record there would misfire this early-return
-        # path even when dmarc_records is non-empty elsewhere.
-        near_misses = [
-            (r, version_tag_deviations(
-                r, "DMARC1", allow_whitespace=True, case_sensitive=True
-            ))
-            for r in dmarc_recs
-        ]
-        near_misses = [(r, d) for r, d in near_misses if d]
-        if near_misses:
-            record, reasons = near_misses[0]
-            result["malformed_record"] = record
-            _add_issue(
-                "error",
-                "DMARC TXT record is malformed and will be ignored",
-                f"The TXT record at '_dmarc.{domain}' is '{record}', but "
-                + ", and ".join(reasons or []) + ". RFC 9989 section 4.7 defines the "
-                "version tag value as case sensitive, so receivers discard "
-                "this record and treat the domain as having no DMARC "
-                "protection, exactly as if nothing were published.",
-                "Republish the record starting with exactly 'v=DMARC1;'.",
-                business_risk_key="DMARC_NO_RECORD",
-            )
-            result["ttl"] = _lookup_ttl(dmarc_fqdn, "TXT")
-            return result
-        _add_issue(
+def _report_no_dmarc_record(result: Dict[str, Any], dmarc_recs: List[str], domain: str,
+                            dmarc_fqdn: str) -> Dict[str, Any]:
+    """Nothing at the name is a DMARC record: either nothing is published, or
+    what is there is a near miss that receivers discard.
+    """
+    result["status"] = "error"
+    # A near miss is not the same as nothing published. Whoever wrote
+    # v=dmarc1 at _dmarc meant to turn DMARC on, and "no record found"
+    # sends them looking for a record that is already there. Mirrors the
+    # malformed_record handling in check_mta_sts/check_tls_rpt. Recomputed
+    # here rather than reusing the pre-check loop above: that loop runs
+    # over every record regardless of whether a valid one also exists, so
+    # capturing malformed_record there would misfire this early-return
+    # path even when dmarc_records is non-empty elsewhere.
+    near_misses = [
+        (r, version_tag_deviations(
+            r, "DMARC1", allow_whitespace=True, case_sensitive=True
+        ))
+        for r in dmarc_recs
+    ]
+    near_misses = [(r, d) for r, d in near_misses if d]
+    if near_misses:
+        record, reasons = near_misses[0]
+        result["malformed_record"] = record
+        _dmarc_issue(
+            result,
             "error",
-            "No DMARC record found",
-            f"No DMARC record exists at '_dmarc.{domain}'. "
-            "Google, Yahoo, and Microsoft (Outlook.com) require a DMARC record from senders of 5,000 or more messages "
-            "a day to their users, and say non-compliant mail may be rate limited, blocked, "
-            "or sent to spam. "
-            "You also have no aggregate reporting visibility into who is sending as your domain.",
-            f"Publish a DMARC record at _dmarc.{domain} starting with p=none and an rua address for aggregate reporting.",
+            "DMARC TXT record is malformed and will be ignored",
+            f"The TXT record at '_dmarc.{domain}' is '{record}', but "
+            + ", and ".join(reasons or []) + ". RFC 9989 section 4.7 defines the "
+            "version tag value as case sensitive, so receivers discard "
+            "this record and treat the domain as having no DMARC "
+            "protection, exactly as if nothing were published.",
+            "Republish the record starting with exactly 'v=DMARC1;'.",
             business_risk_key="DMARC_NO_RECORD",
         )
+        result["ttl"] = _lookup_ttl(dmarc_fqdn, "TXT")
         return result
+    _dmarc_issue(
+        result,
+        "error",
+        "No DMARC record found",
+        f"No DMARC record exists at '_dmarc.{domain}'. "
+        "Google, Yahoo, and Microsoft (Outlook.com) require a DMARC record from senders of 5,000 or more messages "
+        "a day to their users, and say non-compliant mail may be rate limited, blocked, "
+        "or sent to spam. "
+        "You also have no aggregate reporting visibility into who is sending as your domain.",
+        f"Publish a DMARC record at _dmarc.{domain} starting with p=none and an rua address for aggregate reporting.",
+        business_risk_key="DMARC_NO_RECORD",
+    )
+    return result
 
-    # ── Step 2: Multiple records = none valid (RFC 7489) ────────
-    if len(dmarc_records) > 1:
-        result["status"] = "error"
-        _add_issue(
-            "error",
-            f"Multiple DMARC records found ({len(dmarc_records)})",
-            "RFC 7489 requires exactly one DMARC record per domain. "
-            "When multiple records exist, DMARC processing aborts entirely. "
-            "None of them are valid. This is the same as having no DMARC at all.",
-            "Remove duplicate DMARC records so only one remains.",
-            business_risk_key="DMARC_MULTIPLE_RECORDS",
-        )
-        result["record"] = dmarc_records[0]
-        # Every record, so the card and the plan can name them all. The tags
-        # of none of them are parsed: no record here is the policy, and
-        # reading the first as one put "p=none, monitoring" in the summary of
-        # a domain that has no DMARC policy at all.
-        result["multiple_records"] = list(dmarc_records)
-        result["strict_validation"] = _validate_dmarc_strict(
-            dmarc_records[0], dmarc_records_count=len(dmarc_records)
-        )
-        result["legacy_validation"] = _validate_dmarc_legacy(
-            dmarc_records[0], dmarc_records_count=len(dmarc_records)
-        )
-        return result
 
-    record = dmarc_records[0]
-    result["record"] = record
+def _report_multiple_dmarc_records(result: Dict[str, Any],
+                                   dmarc_records: List[str]) -> Dict[str, Any]:
+    """Two or more DMARC records: none of them is the policy (RFC 7489)."""
+    result["status"] = "error"
+    _dmarc_issue(
+        result,
+        "error",
+        f"Multiple DMARC records found ({len(dmarc_records)})",
+        "RFC 7489 requires exactly one DMARC record per domain. "
+        "When multiple records exist, DMARC processing aborts entirely. "
+        "None of them are valid. This is the same as having no DMARC at all.",
+        "Remove duplicate DMARC records so only one remains.",
+        business_risk_key="DMARC_MULTIPLE_RECORDS",
+    )
+    result["record"] = dmarc_records[0]
+    # Every record, so the card and the plan can name them all. The tags
+    # of none of them are parsed: no record here is the policy, and
+    # reading the first as one put "p=none, monitoring" in the summary of
+    # a domain that has no DMARC policy at all.
+    result["multiple_records"] = list(dmarc_records)
+    result["strict_validation"] = _validate_dmarc_strict(
+        dmarc_records[0], dmarc_records_count=len(dmarc_records)
+    )
+    result["legacy_validation"] = _validate_dmarc_legacy(
+        dmarc_records[0], dmarc_records_count=len(dmarc_records)
+    )
+    return result
 
-    # Capture TTL for freshness indicators
-    result["ttl"] = _lookup_ttl(dmarc_fqdn, "TXT")
 
-    # ── Step 2b: Long record warning ────────────────────────────
+def _check_dmarc_record_format(result: Dict[str, Any], record: str) -> None:
+    """Whole-record problems, checked before the tags are parsed because
+    they can make parsing unreliable: length, characters, separators, quotes.
+    """
     if len(record) > 1000:
-        _add_issue(
+        _dmarc_issue(
+            result,
             "warning",
             f"DMARC record is very long ({len(record)} characters)",
             "This DMARC record exceeds 1000 characters. DNS responses over "
@@ -1326,14 +1341,11 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
             "or removing unnecessary tags.",
         )
 
-    # ── Step 3: Structural / formatting syntax checks ───────────
-    # These run BEFORE tag parsing because they can make parsing unreliable.
-
-    # 3a. Lowercase v=dmarc1 is handled by the pre-check above Step 1.
+    # Lowercase v=dmarc1 is handled by _note_miscased_dmarc_records.
     # Records reaching here have already passed the strict v=DMARC1 filter.
     stripped = record.strip()
 
-    # 3b. Characters outside printable ASCII. RFC 9989 section 4.8 allows
+    # Characters outside printable ASCII. RFC 9989 section 4.8 allows
     # only SP and HTAB as whitespace and ALPHA in tag names, so a
     # non-breaking space after a semicolon (pasted from a web page) makes the
     # next tag unreadable: a receiver sees no p= and applies no policy. Every
@@ -1348,7 +1360,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                  else "an invisible or non-ASCII space" if _ch.isspace()
                  else "a non-ASCII character")
         result["non_ascii_record"] = True
-        _add_fatal_syntax(
+        _dmarc_fatal_syntax(
+            result,
             f"The record contains {_name} (U+{ord(_ch):04X})",
             f"There is {_name} (U+{ord(_ch):04X}) after \"{_before}\""
             + (f", and {len(_odd) - 1} more like it" if len(_odd) > 1 else "")
@@ -1361,10 +1374,11 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                 " " if (c.isspace() or not (" " <= c <= "~")) else c for c in record)).strip(),
         )
 
-    # 3c. Separator errors (dmarc.org: colons, slashes, missing semicolons)
+    # Separator errors (dmarc.org: colons, slashes, missing semicolons)
     # Check for colons used as separators (v=DMARC1: p=none: ...)
     if re.search(r"DMARC1\s*:", stripped, re.IGNORECASE):
-        _add_fatal_syntax(
+        _dmarc_fatal_syntax(
+            result,
             "Colons used as tag separators instead of semicolons",
             "DMARC tags must be separated by semicolons (;), not colons (:). "
             "This record will not be parsed correctly by any receiver.",
@@ -1375,7 +1389,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
     # A report URI may end in a slash (rua=mailto:a@b.test,https://r.b.test/;
     # RFC 9989 section 4.7 allows any URI), so URIs are taken out first.
     if "/;" in re.sub(r"[A-Za-z][A-Za-z0-9+.-]*:[^,;\s]*", "", record):
-        _add_fatal_syntax(
+        _dmarc_fatal_syntax(
+            result,
             "Forward-slash characters before semicolons",
             "The record contains '/;' sequences, likely confusing forward-slash "
             "with backslash escaping. Receivers will not parse this correctly.",
@@ -1387,17 +1402,19 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
 
     # Check for no separators at all (v=DMARC1 p=none pct=100)
     if ";" not in record and " p=" in record.lower():
-        _add_fatal_syntax(
+        _dmarc_fatal_syntax(
+            result,
             "No semicolon separators between tags",
             "DMARC tags must be separated by semicolons. This record uses spaces "
             "only, which means receivers cannot parse the tags.",
             "Add semicolons between each tag: v=DMARC1; p=none; ...",
         )
 
-    # 3e. Commas used as tag separators (dmarcchecker.app: bonkerscorner.com example)
+    # Commas used as tag separators (dmarcchecker.app: bonkerscorner.com example)
     # Pattern: value, tag= (e.g., "adkim=r, aspf=r, pct=100")
     if re.search(r'=[^\s;,]+\s*,\s*[a-z]+=', record, re.IGNORECASE):
-        _add_fatal_syntax(
+        _dmarc_fatal_syntax(
+            result,
             "Commas used as tag separators instead of semicolons",
             "DMARC tags must be separated by semicolons (;). Commas (,) are only "
             "valid inside rua/ruf tags to list multiple report addresses. "
@@ -1406,10 +1423,11 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
             "Replace commas between tags with semicolons.",
         )
 
-    # 3f. Stray quotes wrapping the record
+    # Stray quotes wrapping the record
     if stripped.startswith('"') or stripped.startswith('\\"') or \
        stripped.startswith("'") or stripped.endswith('"') or stripped.endswith("'"):
-        _add_syntax(
+        _dmarc_syntax(
+            result,
             "Record contains stray quotation marks",
             "The DMARC record has quote characters that are part of the DNS value. "
             "Quotes are used by some DNS interfaces for entry, but should not appear "
@@ -1417,7 +1435,55 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
             "Remove leading/trailing quotation marks from the DNS TXT value.",
         )
 
-    # ── Step 4: Parse tags ──────────────────────────────────────
+
+def _note_removed_dmarc_tag(result: Dict[str, Any], tag: str) -> None:
+    """What RFC 9989 says about a tag it removed, tag by tag."""
+    if tag == "pct":
+        _dmarc_issue(
+            result,
+            "warning",
+            "Removed tag: 'pct' (RFC 9989 section C.5.2)",
+            "RFC 9989 section C.5.2 (Tags Removed) and section A.6 explicitly "
+            "remove the pct tag. The RFC 9989 testing mechanism is "
+            "the t tag (section 4.7): t=y signals receivers to apply the "
+            "policy one level below the published p value. Current "
+            "RFC 7489 receivers still honor pct, but RFC 9989-"
+            "compliant receivers will ignore it.",
+            "Remove the pct tag. If you were using pct<100 to test enforcement, set t=y instead.",
+        )
+    elif tag == "ri":
+        _dmarc_issue(
+            result,
+            "info",
+            "Removed tag: 'ri' (RFC 9989 section C.5.2)",
+            "RFC 9989 section C.5.2 (Tags Removed) explicitly lists "
+            "ri among the tags removed from the protocol, so it "
+            "is also absent from the section 4.7 tag registry. Current "
+            "RFC 7489 receivers may still honor ri, but RFC 9989-"
+            "compliant receivers will ignore it; in practice "
+            "receivers send aggregate reports on their own "
+            "schedule regardless of ri.",
+            "Remove the ri tag.",
+        )
+    elif tag == "rf":
+        _dmarc_issue(
+            result,
+            "info",
+            "Removed tag: 'rf' (RFC 9989 section C.5.2)",
+            "RFC 9989 section C.5.2 (Tags Removed) explicitly lists "
+            "rf among the tags removed from the protocol, so it "
+            "is also absent from the section 4.7 tag registry. The only "
+            "value ever defined was 'afrf', so the tag never "
+            "carried useful information; RFC 9989-compliant "
+            "receivers will ignore it.",
+            "Remove the rf tag.",
+        )
+
+
+def _parse_dmarc_tags(result: Dict[str, Any], record: str) -> Dict[str, str]:
+    """Split the record into tags, noting duplicates, unknown and removed
+    tags, and a version tag that is not first. Returns tag name to value.
+    """
     tags = {}
     tag_positions = []  # Track order for the v= position check
     seen_tags = {}      # Track duplicates
@@ -1436,7 +1502,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
 
             # Check for duplicate tags
             if key_clean in seen_tags:
-                _add_fatal_syntax(
+                _dmarc_fatal_syntax(
+                    result,
                     f"Duplicate tag: '{key_clean}' appears multiple times",
                     f"The tag '{key_clean}' is defined more than once. "
                     "RFC 7489 does not define behavior for duplicate tags, so "
@@ -1446,53 +1513,17 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
             seen_tags[key_clean] = value_clean
 
             # Check for unknown/misspelled tags
-            if key_clean not in KNOWN_TAGS and key_clean not in DEPRECATED_TAGS:
-                _add_syntax(
+            if key_clean not in _DMARC_KNOWN_TAGS and key_clean not in _DMARC_REMOVED_TAGS:
+                _dmarc_syntax(
+                    result,
                     f"Unknown tag: '{key_clean}'",
                     f"The tag '{key_clean}' is not defined in the DMARC specification. "
                     "It will be ignored by receivers. This may be a typo "
                     "(e.g., 'plicy' instead of 'p', 'rau' instead of 'rua').",
-                    f"Check spelling. Valid DMARC tags are: {', '.join(sorted(KNOWN_TAGS))}.",
+                    f"Check spelling. Valid DMARC tags are: {', '.join(sorted(_DMARC_KNOWN_TAGS))}.",
                 )
-            elif key_clean in DEPRECATED_TAGS:
-                # Tag-specific deprecation guidance per RFC 9989
-                if key_clean == "pct":
-                    _add_issue(
-                        "warning",
-                        "Removed tag: 'pct' (RFC 9989 section C.5.2)",
-                        "RFC 9989 section C.5.2 (Tags Removed) and section A.6 explicitly "
-                        "remove the pct tag. The RFC 9989 testing mechanism is "
-                        "the t tag (section 4.7): t=y signals receivers to apply the "
-                        "policy one level below the published p value. Current "
-                        "RFC 7489 receivers still honor pct, but RFC 9989-"
-                        "compliant receivers will ignore it.",
-                        "Remove the pct tag. If you were using pct<100 to test enforcement, set t=y instead.",
-                    )
-                elif key_clean == "ri":
-                    _add_issue(
-                        "info",
-                        "Removed tag: 'ri' (RFC 9989 section C.5.2)",
-                        "RFC 9989 section C.5.2 (Tags Removed) explicitly lists "
-                        "ri among the tags removed from the protocol, so it "
-                        "is also absent from the section 4.7 tag registry. Current "
-                        "RFC 7489 receivers may still honor ri, but RFC 9989-"
-                        "compliant receivers will ignore it; in practice "
-                        "receivers send aggregate reports on their own "
-                        "schedule regardless of ri.",
-                        "Remove the ri tag.",
-                    )
-                elif key_clean == "rf":
-                    _add_issue(
-                        "info",
-                        "Removed tag: 'rf' (RFC 9989 section C.5.2)",
-                        "RFC 9989 section C.5.2 (Tags Removed) explicitly lists "
-                        "rf among the tags removed from the protocol, so it "
-                        "is also absent from the section 4.7 tag registry. The only "
-                        "value ever defined was 'afrf', so the tag never "
-                        "carried useful information; RFC 9989-compliant "
-                        "receivers will ignore it.",
-                        "Remove the rf tag.",
-                    )
+            elif key_clean in _DMARC_REMOVED_TAGS:
+                _note_removed_dmarc_tag(result, key_clean)
 
             # First occurrence wins on a duplicate tag, matching
             # _validate_dmarc_strict / _validate_dmarc_legacy's tag_dict
@@ -1503,29 +1534,31 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
         else:
             # Fragment without '=' — could be bare mailto: or junk
             if "mailto:" in part.lower():
-                _add_syntax(
+                _dmarc_syntax(
+                    result,
                     "Bare mailto: address without tag prefix",
                     "A 'mailto:' address appears without a rua= or ruf= tag prefix. "
                     "Receivers will ignore it and no reports will be sent.",
                     "Change to: rua=mailto:address@example.com",
                 )
 
-    # ── Step 5: Tag ordering checks ─────────────────────────────
-    # 5a. v= must be first tag (RFC 7489 §6.3, dmarc.org)
+    # v= must be first tag (RFC 7489 §6.3, dmarc.org)
     if tag_positions and tag_positions[0] != "v":
-        _add_fatal_syntax(
+        _dmarc_fatal_syntax(
+            result,
             "Version tag (v=DMARC1) is not the first tag",
             "RFC 7489 requires v=DMARC1 to be the very first tag in the record. "
             "If it appears anywhere else, receivers may ignore the entire record.",
             "Move v=DMARC1 to the beginning of the record.",
         )
+    return tags
 
-    # No rule for p=. RFC 9989 section 4.8's ABNF is dmarc-version followed
-    # by the other tags in any order; only v= has a fixed position.
 
-    # ── Step 6: Extract and validate individual tag values ──────
-
-    # 6a. Policy (p=) — required tag. Syntax errors are emitted here;
+def _check_dmarc_policy_tags(result: Dict[str, Any], tags: Dict[str, str], domain: str) -> str:
+    """Validate p=, sp= and np=, and apply the receiver-side recovery of
+    RFC 9989 section 4.10.1. Returns the policy receivers apply.
+    """
+    # Policy (p=) — required tag. Syntax errors are emitted here;
     #     receiver-side recovery (RFC 9989 §4.10.1) is decided after
     #     sp= and np= have also been validated.
     raw_policy = tags.get("p", "")
@@ -1533,57 +1566,47 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
     result["policy"] = policy
 
     p_missing = not raw_policy
-    p_invalid_value = bool(raw_policy) and policy not in VALID_POLICIES
+    p_invalid_value = bool(raw_policy) and policy not in _DMARC_VALID_POLICIES
 
     if p_invalid_value:
-        # Check for common misspellings (dmarc.org dataset)
-        suggestions = {
-            "monitor": "p=monitor was used in early DMARC drafts but was replaced by p=none before publication.",
-            "quarintine": "Misspelling of 'quarantine'.",
-            "quarantaine": "Misspelling of 'quarantine'.",
-            "quaranteen": "Misspelling of 'quarantine'.",
-            "qurantine": "Misspelling of 'quarantine'.",
-            "blocked": "'blocked' is not a valid DMARC policy.",
-            "block": "'block' is not a valid DMARC policy.",
-            "deny": "'deny' is not a valid DMARC policy.",
-            "discard": "'discard' is not a valid DMARC policy.",
-            "accept": "'accept' is not a valid DMARC policy.",
-        }
-        hint = suggestions.get(policy, "")
+        hint = _DMARC_POLICY_MISTAKES.get(policy, "")
         extra = f" {hint}" if hint else ""
-        _add_syntax(
+        _dmarc_syntax(
+            result,
             f"Invalid policy value: p={raw_policy}",
             f"'{raw_policy}' is not a valid DMARC policy.{extra} "
             "Only three values are allowed: none, quarantine, or reject.",
             "Change to p=none, p=quarantine, or p=reject.",
         )
 
-    # 6b. Subdomain policy (sp=)
+    # Subdomain policy (sp=)
     raw_sp = tags.get("sp", "")
     sp = raw_sp.lower() if raw_sp else None
     result["sp"] = sp
-    sp_invalid_value = bool(raw_sp) and sp not in VALID_POLICIES
+    sp_invalid_value = bool(raw_sp) and sp not in _DMARC_VALID_POLICIES
     if sp_invalid_value:
-        _add_syntax(
+        _dmarc_syntax(
+            result,
             f"Invalid subdomain policy: sp={raw_sp}",
             f"'{raw_sp}' is not a valid subdomain policy. Same rules as p= apply.",
             "Change to sp=none, sp=quarantine, or sp=reject.",
         )
 
-    # 6b2. Non-existent subdomain policy (np=) — RFC 9989 §4.7
+    # Non-existent subdomain policy (np=) — RFC 9989 §4.7
     raw_np = tags.get("np", "")
     np_val = raw_np.lower() if raw_np else None
     result["np"] = np_val
-    np_invalid_value = bool(raw_np) and np_val not in VALID_POLICIES
+    np_invalid_value = bool(raw_np) and np_val not in _DMARC_VALID_POLICIES
     if np_invalid_value:
-        _add_syntax(
+        _dmarc_syntax(
+            result,
             f"Invalid non-existent subdomain policy: np={raw_np}",
             f"'{raw_np}' is not a valid np policy. Same rules as p= apply. "
             "The np tag controls policy for subdomains that don't exist in DNS.",
             "Change to np=none, np=quarantine, or np=reject.",
         )
 
-    # 6b-recovery. RFC 9989 §4.10.1 receiver behavior.
+    # Recovery. RFC 9989 §4.10.1 receiver behavior.
     #
     # Verbatim from §4.10.1:
     #   "If a retrieved DMARC Policy Record does not contain a valid 'p'
@@ -1598,7 +1621,7 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
     # The trigger covers all four cases: missing p, invalid p, invalid
     # sp, invalid np. Recovery is RFC 9989-only; RFC 7489 has no such
     # fallback. We surface the interop split so users don't assume the
-    # broken record is universally honored. Per-tag _add_syntax above
+    # broken record is universally honored. Per-tag _dmarc_syntax above
     # is preserved — recovery is a separate, receiver-side concern.
     recovery_trigger: Optional[Tuple[str, Optional[str], str]] = None
     if p_missing:
@@ -1619,7 +1642,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
             result["policy"] = policy
             result["policy_recovery_applied"] = True
             if rec_kind == "missing":
-                _add_issue(
+                _dmarc_issue(
+                    result,
                     "warning",
                     "Missing p= tag. Receiving mail servers treat the "
                     "record as p=none.",
@@ -1629,7 +1653,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                     "Add p= so the record states its policy.",
                 )
             else:
-                _add_issue(
+                _dmarc_issue(
+                    result,
                     "warning",
                     f"Invalid {rec_tag_name}= value: {rec_tag_name}="
                     f"{rec_tag_value}. Receiving mail servers treat the "
@@ -1642,7 +1667,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                 )
         else:
             if rec_kind == "missing":
-                _add_fatal_syntax(
+                _dmarc_fatal_syntax(
+                    result,
                     "Missing required policy tag (p=) and no valid rua= URI",
                     "Per RFC 9989 section 4.10.1, a record without a valid "
                     "p= tag is recoverable only when rua= contains at "
@@ -1655,7 +1681,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                     "should receive aggregate reports.",
                 )
             else:
-                _add_issue(
+                _dmarc_issue(
+                    result,
                     "error",
                     f"Invalid {rec_tag_name}= value AND no valid rua= URI. "
                     f"Per RFC 9989 section 4.10.1, this record yields no "
@@ -1671,21 +1698,27 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                     f"such as rua=mailto:reports@{domain}.",
                     business_risk_key="DMARC_PARSE_FAILURE",
                 )
+    return policy
 
-    # 6b3. Test mode (t=) — RFC 9989 §4.7
+
+def _check_dmarc_flag_tags(result: Dict[str, Any], tags: Dict[str, str]) -> None:
+    """Validate t= (test mode) and psd= (RFC 9989 section 4.7)."""
+    # Test mode (t=) — RFC 9989 §4.7
     raw_t = tags.get("t", "")
     if raw_t and raw_t.lower() not in ("y", "n"):
-        _add_syntax(
+        _dmarc_syntax(
+            result,
             f"Invalid test mode value: t={raw_t}",
             "The t tag only accepts 'y' (testing) or 'n' (enforce). "
             f"'{raw_t}' is not valid.",
             "Use t=y to test (policy drops one level) or t=n / omit the tag to enforce.",
         )
 
-    # 6b4. PSD flag (psd=) — RFC 9989 §4.7
+    # PSD flag (psd=) — RFC 9989 §4.7
     raw_psd = tags.get("psd", "")
     if raw_psd and raw_psd.lower() not in ("y", "n", "u"):
-        _add_syntax(
+        _dmarc_syntax(
+            result,
             f"Invalid PSD flag value: psd={raw_psd}",
             "The psd tag only accepts 'y' (is a PSD), 'n' (not a PSD, is an "
             "Organizational Domain), or 'u' (unknown/default). "
@@ -1694,7 +1727,11 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
         )
     result["psd"] = raw_psd.lower() if raw_psd else None
 
-    # 6c. rua (aggregate reports)
+
+def _check_dmarc_report_addresses(result: Dict[str, Any], tags: Dict[str, str],
+                                  domain: str) -> None:
+    """Validate the rua= and ruf= report addresses."""
+    # rua (aggregate reports)
     raw_rua = tags.get("rua", "")
     result["rua"] = raw_rua if raw_rua else None
     if raw_rua:
@@ -1705,7 +1742,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                 # A URI, so not a syntax fault, but receivers send aggregate
                 # reports by mail only. "Change to rua=mailto:https://..."
                 # was the fix offered for it.
-                _add_issue(
+                _dmarc_issue(
+                    result,
                     "info",
                     f"rua lists a web address: {addr}",
                     "Receivers send DMARC aggregate reports by email, to mailto: "
@@ -1715,7 +1753,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                     "your reporting service gave you.",
                 )
             elif addr and not addr.lower().startswith("mailto:"):
-                _add_issue(
+                _dmarc_issue(
+                    result,
                     "warning",
                     f"rua address missing 'mailto:' prefix: {addr}",
                     "DMARC requires report addresses to be written as URIs with "
@@ -1730,7 +1769,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
         result["rua_usable"] = _is_rua_syntactically_valid(raw_rua)
         if not result["rua_usable"] and all(
                 re.match(r"(?i)(mailto|https?):", a) for a in rua_addrs if a):
-            _add_issue(
+            _dmarc_issue(
+                result,
                 "warning",
                 f"rua names no address that can receive reports: rua={raw_rua}",
                 "The rua tag is there, but nothing in it is a mailbox "
@@ -1741,14 +1781,15 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                 + domain,
             )
 
-    # 6d. ruf (forensic reports)
+    # ruf (forensic reports)
     raw_ruf = tags.get("ruf", "")
     result["ruf"] = raw_ruf if raw_ruf else None
     if raw_ruf:
         ruf_addrs = [a.strip() for a in raw_ruf.split(",")]
         for addr in ruf_addrs:
             if addr and not addr.lower().startswith("mailto:"):
-                _add_issue(
+                _dmarc_issue(
+                    result,
                     "warning",
                     f"ruf address missing 'mailto:' prefix: {addr}",
                     "DMARC requires report addresses to be written as URIs with "
@@ -1759,36 +1800,42 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
             elif addr and "!" in addr[7:]:
                 _emit_size_modifier_info(result, "ruf", addr)
 
-    # 6e. adkim (DKIM alignment)
+
+def _check_dmarc_option_tags(result: Dict[str, Any], tags: Dict[str, str]) -> None:
+    """Validate adkim=, aspf=, pct=, fo=, rf= and ri=."""
+    # adkim (DKIM alignment)
     raw_adkim = tags.get("adkim", "")
     result["adkim"] = raw_adkim.lower() if raw_adkim else None
-    if raw_adkim and raw_adkim.lower() not in VALID_ADKIM_ASPF:
-        _add_syntax(
+    if raw_adkim and raw_adkim.lower() not in _DMARC_ALIGNMENT_MODES:
+        _dmarc_syntax(
+            result,
             f"Invalid adkim value: adkim={raw_adkim}",
             "DKIM alignment mode must be 'r' (relaxed) or 's' (strict). "
             f"'{raw_adkim}' is not valid.",
             "Change to adkim=r (relaxed, recommended) or adkim=s (strict).",
         )
 
-    # 6f. aspf (SPF alignment)
+    # aspf (SPF alignment)
     raw_aspf = tags.get("aspf", "")
     result["aspf"] = raw_aspf.lower() if raw_aspf else None
-    if raw_aspf and raw_aspf.lower() not in VALID_ADKIM_ASPF:
-        _add_syntax(
+    if raw_aspf and raw_aspf.lower() not in _DMARC_ALIGNMENT_MODES:
+        _dmarc_syntax(
+            result,
             f"Invalid aspf value: aspf={raw_aspf}",
             "SPF alignment mode must be 'r' (relaxed) or 's' (strict). "
             f"'{raw_aspf}' is not valid.",
             "Change to aspf=r (relaxed, recommended) or aspf=s (strict).",
         )
 
-    # 6g. pct (percentage) — removed in RFC 9989
+    # pct (percentage) — removed in RFC 9989
     # Still validate if present since current receivers still honor it
     raw_pct = tags.get("pct", "")
     if raw_pct:
         try:
             pct_val = int(raw_pct)
             if pct_val < 0 or pct_val > 100:
-                _add_syntax(
+                _dmarc_syntax(
+                    result,
                     f"pct value out of range: pct={raw_pct}",
                     "The pct tag must be an integer between 0 and 100.",
                     "Change to a value between 0 and 100.",
@@ -1797,7 +1844,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
             else:
                 result["pct"] = pct_val
         except (ValueError, TypeError):
-            _add_syntax(
+            _dmarc_syntax(
+                result,
                 f"pct is not a valid integer: pct={raw_pct}",
                 f"The pct tag value '{raw_pct}' is not a number. "
                 "Receivers will likely ignore this and default to 100.",
@@ -1807,14 +1855,15 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
     else:
         result["pct"] = 100  # Default per RFC 7489
 
-    # 6h. fo (failure reporting options)
+    # fo (failure reporting options)
     raw_fo = tags.get("fo", "")
     result["fo"] = raw_fo if raw_fo else None
     if raw_fo:
         fo_values = [v.strip() for v in raw_fo.split(":")]
         for fv in fo_values:
-            if fv and fv not in VALID_FO:
-                _add_syntax(
+            if fv and fv not in _DMARC_FO_VALUES:
+                _dmarc_syntax(
+                    result,
                     f"Invalid fo value: '{fv}' in fo={raw_fo}",
                     "The fo tag only accepts: 0 (all fail), 1 (any fail), "
                     "d (DKIM fail), s (SPF fail). Values are colon-separated.",
@@ -1822,9 +1871,10 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                 )
         # RFC 9989 section 4.8: dmarc-fo allows at most one of 0 and 1, and
         # each letter once. 0 and 1 are alternatives (section 4.7).
-        _fo_known = [fv for fv in fo_values if fv in VALID_FO]
+        _fo_known = [fv for fv in fo_values if fv in _DMARC_FO_VALUES]
         if ("0" in _fo_known and "1" in _fo_known) or len(_fo_known) != len(set(_fo_known)):
-            _add_syntax(
+            _dmarc_syntax(
+                result,
                 f"Invalid fo combination: fo={raw_fo}",
                 "fo=0 (report when every check fails) and fo=1 (report when any "
                 "check fails) are alternatives, and each value may appear once "
@@ -1832,38 +1882,45 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                 "Use fo=1 (recommended; reports on any authentication failure).",
             )
 
-    # 6i. rf (report format)
+    # rf (report format)
     raw_rf = tags.get("rf", "")
-    if raw_rf and raw_rf.lower() not in VALID_RF:
-        _add_syntax(
+    if raw_rf and raw_rf.lower() not in _DMARC_REPORT_FORMATS:
+        _dmarc_syntax(
+            result,
             f"Invalid report format: rf={raw_rf}",
             "The only valid report format is 'afrf' (Authentication Failure "
             "Reporting Format). This is also the default if rf is omitted.",
             "Remove the rf tag (afrf is the default) or set rf=afrf.",
         )
 
-    # 6j. ri (reporting interval)
+    # ri (reporting interval)
     raw_ri = tags.get("ri", "")
     if raw_ri:
         try:
             ri_val = int(raw_ri)
             if ri_val < 0:
-                _add_syntax(
+                _dmarc_syntax(
+                    result,
                     f"Negative reporting interval: ri={raw_ri}",
                     "The ri tag must be a positive integer (seconds).",
                     "Use ri=86400 (daily, the default) or remove the tag.",
                 )
         except (ValueError, TypeError):
-            _add_syntax(
+            _dmarc_syntax(
+                result,
                 f"ri is not a valid integer: ri={raw_ri}",
                 f"The ri tag value '{raw_ri}' is not a number.",
                 "Use ri=86400 (daily) or remove the tag to use the default.",
             )
 
-    # ── Step 7: Policy-level issues (warnings, not syntax errors) ──
 
+def _note_dmarc_policy_gaps(result: Dict[str, Any], tags: Dict[str, str], policy: str) -> None:
+    """Findings about what the record does, not how it is written: p=none,
+    partial enforcement, test mode, no aggregate reports.
+    """
     if policy == "none":
-        _add_issue(
+        _dmarc_issue(
+            result,
             "warning",
             "DMARC policy is none (monitoring only)",
             "Policy p=none requests no action from receivers when authentication "
@@ -1878,7 +1935,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
     elif policy == "quarantine":
         pct = result["pct"]
         if pct is not None and pct < 100:
-            _add_issue(
+            _dmarc_issue(
+                result,
                 "warning",
                 f"DMARC pct={pct}% (partial enforcement)",
                 f"Only {pct}% of messages that fail authentication are quarantined. "
@@ -1891,7 +1949,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
     elif policy == "reject":
         pct = result["pct"]
         if pct is not None and pct < 100:
-            _add_issue(
+            _dmarc_issue(
+                result,
                 "warning",
                 f"DMARC pct={pct}% on reject policy (partial enforcement)",
                 f"Only {pct}% of messages that fail authentication are rejected. "
@@ -1905,7 +1964,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
     result["t"] = raw_t_val.lower() if raw_t_val else None
     if raw_t_val and raw_t_val.lower() == "y" and policy in ("quarantine", "reject"):
         effective = "none" if policy == "quarantine" else "quarantine"
-        _add_issue(
+        _dmarc_issue(
+            result,
             "warning",
             f"DMARC test mode active (t=y). Policy effectively {effective}",
             f"The t=y tag (RFC 9989 section 4.7) signals receivers to apply the policy "
@@ -1944,7 +2004,8 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                 "visibility into who is sending email as your domain or whether "
                 "authentication is passing or failing."
             )
-        _add_issue(
+        _dmarc_issue(
+            result,
             severity,
             "No aggregate reporting (rua) configured",
             plain,
@@ -1954,12 +2015,61 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
             business_risk_key="DMARC_NO_RUA",
         )
 
-    # ── Step 8: Merge syntax errors into issues and set final status ──
+
+def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
+    """Check DMARC record with comprehensive syntax validation.
+
+    Syntax checks based on:
+      - dmarc.org "Common Problems With DMARC Records" (2016)
+      - dmarcchecker.app top-1M domain study
+      - RFC 7489 Section 6.3 (formal grammar)
+      - dmarcian "Top 5 DMARC Deployment Mistakes"
+    """
+    result = _new_dmarc_result(domain)
+    dmarc_fqdn = f"_dmarc.{domain}"
+    _note_dmarc_cname(result, dmarc_fqdn)
+
+    # raise_on_failure distinguishes "no record published" (NXDOMAIN or
+    # NoAnswer, still an empty list) from "the query never completed"
+    # (SERVFAIL, REFUSED, timeout). Collapsing the two told operators with a
+    # perfectly good DMARC record that they had none, and offered them a fix
+    # for a problem they did not have.
+    try:
+        dmarc_recs = _lookup_txt(dmarc_fqdn, raise_on_failure=True)
+    except dns.exception.DNSException:
+        log.info("DMARC lookup did not complete for %s", dmarc_fqdn)
+        result["status"] = "unavailable"
+        result["unavailable_reason"] = "dns_lookup_failed"
+        result["lookup_target"] = dmarc_fqdn
+        return result
+
+    _note_miscased_dmarc_records(result, dmarc_recs, dmarc_fqdn)
+    _note_unrelated_txt_at_dmarc(result, dmarc_recs, dmarc_fqdn)
+
+    dmarc_records = [r for r in dmarc_recs if is_dmarc_version_tag(r)]
+    if not dmarc_records:
+        return _report_no_dmarc_record(result, dmarc_recs, domain, dmarc_fqdn)
+    if len(dmarc_records) > 1:
+        return _report_multiple_dmarc_records(result, dmarc_records)
+
+    record = dmarc_records[0]
+    result["record"] = record
+    # TTL for freshness indicators
+    result["ttl"] = _lookup_ttl(dmarc_fqdn, "TXT")
+
+    # The order of these steps is the order findings appear on the card.
+    _check_dmarc_record_format(result, record)
+    tags = _parse_dmarc_tags(result, record)
+    policy = _check_dmarc_policy_tags(result, tags, domain)
+    _check_dmarc_flag_tags(result, tags)
+    _check_dmarc_report_addresses(result, tags, domain)
+    _check_dmarc_option_tags(result, tags)
+    _note_dmarc_policy_gaps(result, tags, policy)
+
     # Syntax problems join the main issues list at their own severity: error
     # for the ones that invalidate the record, warning for the ones receivers
-    # ignore (see _add_syntax).
-    for se in result["syntax_errors"]:
-        result["issues"].append(se)
+    # ignore (see _dmarc_syntax).
+    result["issues"].extend(result["syntax_errors"])
 
     severities = [i["severity"] for i in result["issues"]]
     if "error" in severities:
@@ -1967,16 +2077,10 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
     elif "warning" in severities:
         result["status"] = "warning"
 
-    # ── RFC 9989 Readiness Assessment (informational only) ─────
-    if result["record"]:
-        result["dmarcbis_readiness"] = _assess_dmarcbis_readiness(result)
-        result["strict_validation"] = _validate_dmarc_strict(
-            result["record"], dmarc_records_count=1
-        )
-        result["legacy_validation"] = _validate_dmarc_legacy(
-            result["record"], dmarc_records_count=1
-        )
-
+    # RFC 9989 readiness assessment (informational only)
+    result["dmarcbis_readiness"] = _assess_dmarcbis_readiness(result)
+    result["strict_validation"] = _validate_dmarc_strict(record, dmarc_records_count=1)
+    result["legacy_validation"] = _validate_dmarc_legacy(record, dmarc_records_count=1)
     return result
 
 

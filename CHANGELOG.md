@@ -32,6 +32,11 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
   for ten domains and their output matched on every run. The steps have
   their own tests in tests/test_audit_orchestration_steps.py. One saving:
   the BIMI check's DMARC inputs are read only when BIMI is in scope.
+- `_raw_check_dmarc` is split the same way: 924 lines become a 66 line
+  function that calls one step per concern (record format, tag parsing,
+  policy tags and their recovery, report addresses, option tags, policy
+  gaps). Findings and their order are the same: old and new matched on
+  90,000 generated records.
 - A result with nothing required to fix opens its list of checks, so a
   domain that passes shows what it passed. The list still starts closed
   when the plan has a fix in it.
