@@ -58,6 +58,7 @@ generic_selectors.py       Generic DKIM fallback sweep, LOCAL_SELECTORS
 sendermap_adapter.py       Sendermap on the audit's resolver: the sender map behind the vendor panel, catalog lookups
 anomaly_detector.py        Cross-check anomalies
 ua_classify.py             Browser and bot labels for the audit log
+rdap_age.py                A domain's registration date from RDAP, for the Header Decoder (/api/domain-age)
 
 static/                    App shell, app.js, style.css, theme.js, articles
 tools/                     Operator scripts: live_check.py, rewrite_audit_log_ua.py, gen_requirements.py
