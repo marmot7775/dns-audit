@@ -2780,6 +2780,25 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
                 if not i.get("record"):
                     i["what_note"] = i["host_note"]
 
+    # An rua that names no mailbox is not carried into any proposed record:
+    # "rua=mailto:" is invalid under the RFC 9989 ABNF and receives nothing.
+    # Each record gets the same placeholder the reporting row uses (#456).
+    _rua_home = _inh_from or domain
+    for i in items:
+        if i["protocol"] != "DMARC" or not i.get("record"):
+            continue
+        _rec_rua = _parse_record_tags(i["record"]).get("rua")
+        if _rec_rua is not None and not _rua_has_mailbox(_rec_rua) and _rua_home:
+            _ph = f"mailto:{plan_records.RUA_PLACEHOLDER}@{_rua_home}"
+            i["record"] = _edit_dmarc_record(i["record"], {"rua": _ph}) or i["record"]
+            if i.get("_dmarc_edit") is not None:
+                i["_dmarc_edit"] = {**i["_dmarc_edit"],
+                                    "set": {**(i["_dmarc_edit"].get("set") or {}), "rua": _ph}}
+            _ph_note = (f"Replace {plan_records.RUA_PLACEHOLDER} with the mailbox or report "
+                        "service that should receive the reports.")
+            if _ph_note not in (i.get("host_note") or ""):
+                i["host_note"] = f"{i['host_note']} {_ph_note}" if i.get("host_note") else _ph_note
+
     # A record that keeps pct below 100 says so beside it, under the record
     # where the host note goes on the web and in the PDF.
     for i in items:
@@ -3649,9 +3668,28 @@ def _build_dmarcbis_card_data(readiness: Optional[Dict], record: Optional[str]) 
     # Build suggested record + changes list
     changes = []
     new_record_tags = dict(tags)
+    _words = ("none", "quarantine", "reject")
+    # The next edit at the same policy keeps no invalid policy word, the way
+    # plan_records.dmarc_repair drops them, and derives nothing from one.
+    for _t in ("sp", "np"):
+        _v = new_record_tags.get(_t)
+        if _v is not None and _v.lower() not in _words:
+            new_record_tags.pop(_t)
+            changes.append({
+                "type": "removed", "tag": _t,
+                "reason": (f"Removed {_t}={_v}: it is not a policy word, so receivers "
+                           f"ignore it (RFC 9989 section 4.7)."),
+                "source": "rfc9989", "spec_reference": "RFC 9989 section 4.7",
+            })
+    _p_valid = (new_record_tags.get("p") or "").lower() in _words
 
     for dep in deprecated:
         tag_name = dep["tag"]
+        if (tag_name == "pct" and (new_record_tags.get("pct") or "100").strip() != "100"):
+            # pct below 100 is still honoured by RFC 7489 receivers, so
+            # dropping it raises enforcement there, which is not "same
+            # policy". _edit_dmarc_record keeps it for the same reason.
+            continue
         if tag_name in new_record_tags:
             val = new_record_tags.pop(tag_name)
             source = dep.get("source", "editorial")
@@ -3675,7 +3713,7 @@ def _build_dmarcbis_card_data(readiness: Optional[Dict], record: Optional[str]) 
                 "spec_reference": spec_ref,
             })
 
-    if not np_info.get("present"):
+    if not np_info.get("present") and _p_valid and "np" not in new_record_tags:
         np_src_tag = "sp" if "sp" in new_record_tags else "p"
         np_value = new_record_tags.get(np_src_tag, "none")
         new_record_tags["np"] = np_value
@@ -3701,7 +3739,8 @@ def _build_dmarcbis_card_data(readiness: Optional[Dict], record: Optional[str]) 
         if t not in tag_order:
             parts.append(f"{t}={v}")
 
-    suggested_record = "; ".join(parts) if changes else None
+    # An invalid p= is a decision this panel cannot make for the owner.
+    suggested_record = "; ".join(parts) if changes and _p_valid else None
 
     # The score grades only what can fail. An info row is advice the row's
     # own note calls optional (np, psd), so counting it as a miss scored a
@@ -4466,7 +4505,10 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
             for d in (report_dests or [])
             if d.get("authorized") is False
         ]
-        if report_dests and raw.get("rua"):
+        if raw.get("rua") and raw.get("rua_usable") is False:
+            details.append({"type": "warning",
+                            "text": "Aggregate reporting (rua) names no mailbox, so no report can arrive"})
+        elif report_dests and raw.get("rua"):
             rua_dests = [d for d in report_dests if d["type"] == "rua"]
             unauthorized = [d for d in rua_dests if d.get("authorized") is False]
             if unauthorized:
@@ -4678,8 +4720,20 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
                 k, _, v = part.partition("=")
                 _parsed.setdefault(k.strip().lower(), v.strip())
         _pol = _parsed.get("p", "").lower()
+        # An rua that names no mailbox reports nothing, so every reading
+        # below treats it as absent: the "No aggregate reporting" warning,
+        # its plan row and the health verdict (#456, #457).
+        _rua_dead = "rua" in _parsed and not _rua_has_mailbox(_parsed["rua"])
+        if _rua_dead:
+            _parsed = {k: v for k, v in _parsed.items() if k != "rua"}
         config_warnings = _detect_dangerous_combinations(
             _parsed, _pol, is_no_mail=is_no_mail, domain=raw.get("domain", ""))
+        if _rua_dead:
+            for w in config_warnings:
+                if w.get("title") == "No aggregate reporting":
+                    w["text"] = ("The rua tag names no mailbox (mailto: followed by an "
+                                 "address), so no aggregate report can arrive. "
+                                 + w["text"].split(". ", 1)[-1])
         # At an enforcing policy the explanation and one detail already say rua
         # is missing. The warning stays in the list, because the health verdict,
         # the roadmap and the summary read it, but it is not printed again.
@@ -4688,6 +4742,28 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
                 if w.get("title") == "No aggregate reporting":
                     w["hidden"] = True
         health = _calculate_dmarcbis_health(_parsed, _pol, config_warnings)
+        # "Ready" is for a record with nothing left to fix. Never beside a
+        # card that fails, a record receivers read as p=none by policy
+        # recovery, an sp or np that is not a policy word, or characters
+        # between tags that RFC 9989 section 4.8 does not allow (#457).
+        _not_ready = []
+        if status == "fail":
+            _not_ready.append("The DMARC card fails")
+        if raw.get("policy_recovery_applied") and not inherited:
+            _not_ready.append("Policy recovery applied")
+        for _t in ("sp", "np"):
+            if _t in _parsed and _parsed[_t].lower() not in ("none", "quarantine", "reject"):
+                _not_ready.append(f"{_t}={_parsed[_t]} is not a policy")
+        if any(not (" " <= c <= "~" or c == "\t") for c in breakdown_record):
+            _not_ready.append("Characters receivers cannot parse")
+        if _not_ready and health.get("status") in ("ready", "compatible"):
+            health = {
+                "status": "attention",
+                "label": "Needs Attention",
+                "color": "amber",
+                "summary": f"This record needs a fix first: {_not_ready[0].lower()}.",
+                "reasons": _not_ready,
+            }
         _domain = raw.get("domain", "")
         # An inherited record lives at the organizational domain, so every
         # edit to it is published there. Built for the subdomain's name, the
@@ -5748,6 +5824,14 @@ def _entry(tag: str, value, is_default: bool, is_absent: bool,
 # ============================================================
 # Dangerous Combination Detection (Prompt 2)
 # ============================================================
+
+def _rua_has_mailbox(rua: Optional[str]) -> bool:
+    """True when rua names at least one mailbox receivers can send to: a
+    mailto: URI with an address (RFC 9989 section 4.7). rua=mailto:, a bare
+    address and an https URI receive no aggregate report."""
+    return any(re.match(r"(?i)mailto:[^@\s]+@[^@\s!]+\.[^@\s!]+", u.strip())
+               for u in (rua or "").split(","))
+
 
 def _detect_dangerous_combinations(tags: Dict[str, str], policy: str, is_no_mail: bool = False,
                                    domain: str = "") -> List[Dict]:
