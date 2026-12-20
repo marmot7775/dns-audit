@@ -700,6 +700,9 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
     protected_count = sum(1 for v in vectors if v.get("status") == "protected")
     exposed_count = sum(1 for v in vectors if v.get("status") == "exposed")
     partial_count = sum(1 for v in vectors if v.get("status") == "partial")
+    # The vector the headline is about: mail that fakes the domain itself.
+    _direct_protected = not any(v.get("name") == "Direct Domain Spoofing"
+                                and v.get("status") != "protected" for v in vectors)
 
     # A red DMARC, SPF or DKIM card is a broken record. The vector count reads
     # only the DMARC policy, so gitlab.com (p=reject, SPF at 13 lookups and a
@@ -1009,8 +1012,13 @@ def build_executive_summary(checks: List[Dict], roadmap: Dict,
         spoof_label, spoof_color = "Not assessed", "neutral"
     elif _vector_total and protected_count == _vector_total:
         spoof_label, spoof_color = "Full", "green"
-    elif protected_count == _vector_total - 1 and _vector_total > 1:
+    elif (protected_count == _vector_total - 1 and _vector_total > 1
+          and _direct_protected):
         spoof_label, spoof_color = "Strong", "green"
+    elif protected_count >= 1 and not _direct_protected:
+        # p=none (or anything short of protecting the domain itself) leaves
+        # direct spoofing open, whatever sp and np cover.
+        spoof_label, spoof_color = "Partial", "amber"
     elif protected_count >= 1 and partial_count:
         spoof_label, spoof_color = "Partial", "amber"
     elif protected_count >= 1:
@@ -1776,7 +1784,8 @@ def _attach_plan_records(items: List[Dict], check_map: Dict[str, Dict], domain: 
                 recs.append(R("replace", "TXT", _host, _exact, enforcing=True,
                               note=staged["condition"],
                               edit={"kind": "dmarc", "base": _cur_dmarc,
-                                    "set": {"p": staged["set_p"]}, "remove": []}))
+                                    "set": {"p": staged["set_p"]},
+                                    "remove": staged_path.tags_removed(_cur_dmarc)}))
             else:
                 recs.append(R("replace", "TXT", _host, enforcing=True, value_from=(
                     "Your DMARC reports. Change p=none to p=quarantine once they show every "

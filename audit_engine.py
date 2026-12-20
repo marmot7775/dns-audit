@@ -1804,6 +1804,17 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                     "d (DKIM fail), s (SPF fail). Values are colon-separated.",
                     "Use fo=1 (recommended; reports on any authentication failure).",
                 )
+        # RFC 9989 section 4.8: dmarc-fo allows at most one of 0 and 1, and
+        # each letter once. 0 and 1 are alternatives (section 4.7).
+        _fo_known = [fv for fv in fo_values if fv in VALID_FO]
+        if ("0" in _fo_known and "1" in _fo_known) or len(_fo_known) != len(set(_fo_known)):
+            _add_syntax(
+                f"Invalid fo combination: fo={raw_fo}",
+                "fo=0 (report when every check fails) and fo=1 (report when any "
+                "check fails) are alternatives, and each value may appear once "
+                "(RFC 9989 section 4.8). Receivers ignore a malformed fo.",
+                "Use fo=1 (recommended; reports on any authentication failure).",
+            )
 
     # 6i. rf (report format)
     raw_rf = tags.get("rf", "")
@@ -2196,7 +2207,9 @@ def _validate_dmarc_strict(record: str, dmarc_records_count: int = 1) -> Dict:
         valid_fo_parts = {"0", "1", "d", "s"}
         fo_parts = re.split(r'[:]', fo_val)
         invalid_fo = [p for p in fo_parts if p not in valid_fo_parts]
-        if invalid_fo or not fo_val:
+        # 0 and 1 are alternatives, and no value repeats (RFC 9989 section 4.8).
+        clash_fo = ({"0", "1"} <= set(fo_parts)) or len(fo_parts) != len(set(fo_parts))
+        if invalid_fo or clash_fo or not fo_val:
             _add("tag_values", "FO_INVALID", "warn",
                  f"fo={fo_val} contains invalid values. Must be 0, 1, d, s or colon-separated combinations.")
         else:

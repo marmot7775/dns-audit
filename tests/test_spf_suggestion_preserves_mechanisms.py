@@ -105,11 +105,15 @@ def test_builder_never_returns_a_record_weaker_than_the_original():
 
 
 def test_builder_preserves_the_all_qualifier_and_its_position():
-    assert _build_suggested_spf("v=spf1 ip4:198.51.100.1 ?all", [GOOGLE]) == (
-        "v=spf1 ip4:198.51.100.1 include:_spf.google.com ?all"
+    assert _build_suggested_spf("v=spf1 ip4:198.51.100.1 -all", [GOOGLE]) == (
+        "v=spf1 ip4:198.51.100.1 include:_spf.google.com -all"
     )
-    # No all mechanism published means none is invented.
-    assert _build_suggested_spf("v=spf1 mx", [GOOGLE]) == "v=spf1 mx include:_spf.google.com"
+    # ?all and a missing all are what the card's fix text asks to change, so
+    # the one suggested record fixes the ending too (#448).
+    assert _build_suggested_spf("v=spf1 ip4:198.51.100.1 ?all", [GOOGLE]) == (
+        "v=spf1 ip4:198.51.100.1 include:_spf.google.com ~all"
+    )
+    assert _build_suggested_spf("v=spf1 mx", [GOOGLE]) == "v=spf1 mx include:_spf.google.com ~all"
 
 
 def test_builder_skips_records_it_cannot_parse():

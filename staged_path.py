@@ -151,4 +151,17 @@ def record_for(stage: Dict, current: str, edit_record: Callable[..., Optional[st
     change to the published policy."""
     if not stage.get("set_p"):
         return None
-    return edit_record(current, {"p": stage["set_p"]})
+    return edit_record(current, {"p": stage["set_p"]}, remove=tags_removed(current))
+
+
+def tags_removed(current: Optional[str]) -> List[str]:
+    """Tags an enforcing stage takes out of the published record.
+
+    t=y asks RFC 9989 receivers to take no action whatever p says (section
+    4.7), so a stage that keeps it does not enforce anything.
+    """
+    for part in (current or "").split(";"):
+        name, eq, value = part.partition("=")
+        if eq and name.strip().lower() == "t" and value.strip().lower() == "y":
+            return ["t"]
+    return []
