@@ -10,6 +10,12 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
 ## [Unreleased]
 
 ### Fixed
+- Sendermap 0.1.19: a subdomain with no DMARC record of its own is credited
+  with the report addresses of the record receivers would apply (RFC 9989
+  tree walk); `v=dmarc1`, `v=stsv1` and DKIM records with the wrong `v=` are
+  no longer read as records; a null MX beside other MX hosts warns; report
+  destinations that share only a public suffix are not authorized; vendor
+  catalog fixes for GoDaddy, Amazon WorkMail, IONOS and SendGrid.
 - The Cert Spotter fallback now reads later pages until Cert Spotter sends
   an empty one, the only end of list its docs name. It used to wait for a
   Link header Cert Spotter does not document, so it stopped after the first
