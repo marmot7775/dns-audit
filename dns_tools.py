@@ -455,7 +455,8 @@ def matches_version_tag(record: str, value: str, *,
 
 def version_tag_deviations(record: str, value: str, *,
                            allow_whitespace: bool,
-                           case_sensitive: bool) -> Optional[List[str]]:
+                           case_sensitive: bool,
+                           anywhere: bool = False) -> Optional[List[str]]:
     """Why a near-miss record will be ignored, for a record plainly meant to be one.
 
     Returns None when ``record`` does not carry this version tag even under the
@@ -463,10 +464,20 @@ def version_tag_deviations(record: str, value: str, *,
     Otherwise returns the reasons it deviates from the spec, empty when it
     conforms. A domain that published a near miss meant to turn the protocol
     on, and telling it why the record is inert beats reporting nothing at all.
+
+    ``anywhere`` also recognizes the version tag later in the record, as one
+    of its ";"-separated tags, and reports that it must come first. MTA-STS
+    and TLS-RPT pass it; DMARC handles that case itself.
     """
     stripped = record.strip()
     loose = re.match(_version_tag_pattern(value, True), stripped, re.IGNORECASE)
     if not loose:
+        if anywhere and any(
+            re.match(_version_tag_pattern(value, True), part.strip(), re.IGNORECASE)
+            for part in stripped.split(";")[1:]
+        ):
+            return [f"the version tag v={value} is not the first tag, and the "
+                    "record has to start with it"]
         return None
 
     reasons = []
@@ -515,7 +526,8 @@ def is_spf_record(record: str) -> bool:
 def mta_sts_version_deviations(record: str) -> Optional[List[str]]:
     """Reasons an intended MTA-STS record at _mta-sts is not one. See above."""
     return version_tag_deviations(record, "STSv1",
-                                  allow_whitespace=False, case_sensitive=True)
+                                  allow_whitespace=False, case_sensitive=True,
+                                  anywhere=True)
 
 
 def is_tls_rpt_version_tag(record: str) -> bool:
@@ -527,7 +539,8 @@ def is_tls_rpt_version_tag(record: str) -> bool:
 def tls_rpt_version_deviations(record: str) -> Optional[List[str]]:
     """Reasons an intended TLS-RPT record at _smtp._tls is not one. See above."""
     return version_tag_deviations(record, "TLSRPTv1",
-                                  allow_whitespace=False, case_sensitive=True)
+                                  allow_whitespace=False, case_sensitive=True,
+                                  anywhere=True)
 
 
 def normalize_domain(value: str) -> str:

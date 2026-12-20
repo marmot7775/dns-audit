@@ -50,5 +50,6 @@ def test_unresolvable_logo_host_says_so():
 
 def test_an_unfinished_lookup_is_not_called_missing():
     titles = [i["issue"] for i in _run(socket.EAI_AGAIN)["issues"]]
-    assert f"Could not resolve {LOGO_HOST}" in titles, titles
+    # Not checked, not a finding (tests/test_mta_sts_policy_fetch_incomplete.py).
+    assert f"Logo not checked: the address lookup for {LOGO_HOST} did not complete" in titles, titles
     assert not any("does not resolve" in t or "private" in t for t in titles), titles

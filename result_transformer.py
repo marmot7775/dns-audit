@@ -8955,7 +8955,24 @@ def transform_mta_sts(raw: Dict, domain: str, has_mx: bool = True, non_mail: boo
     # The lookup never completed, so "not configured" would be a claim about
     # the domain that this audit did not establish.
     if raw.get("status") == "unavailable":
-        return _lookup_unavailable_card("MTA-STS", raw, "MTA-STS policy record")
+        card = _lookup_unavailable_card("MTA-STS", raw, "MTA-STS policy record")
+        if raw.get("unavailable_reason") == "policy_fetch_incomplete":
+            # The TXT record answered; the policy file did not. Say that,
+            # not that a DNS query failed.
+            _why = raw.get("policy_not_checked_reason") or "the policy fetch did not complete"
+            card["record"] = raw.get("txt_record")
+            card["explanation"] = (
+                f"The MTA-STS record at <strong>_mta-sts.{_e(domain)}</strong> was found, "
+                f"but {_e(_why)}, so this audit did not read the policy at "
+                f"<strong>https://mta-sts.{_e(domain)}/.well-known/mta-sts.txt</strong>. "
+                "The policy decides what senders do, so the card is not graded. This is "
+                "not a finding about the domain. Run the audit again to check it."
+            )
+            card["details"] = [
+                {"type": "info", "text": f"Record found at _mta-sts.{_e(domain)}"},
+                {"type": "info", "text": "The policy file was not read, so it was not assessed"},
+            ]
+        return card
 
     # A record is published at _mta-sts but its version tag does not conform,
     # so every sender discards it. Neither of the branches below fits: "no

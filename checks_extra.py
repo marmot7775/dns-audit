@@ -275,8 +275,23 @@ def _validate_mta_sts_txt(record: str) -> Tuple[Dict[str, str], List[Dict]]:
             continue
         key, _, value = part.partition("=")
         _written = key.strip()
+        _spaced = key != key.rstrip() or value != value.lstrip()
         key = _written.lower()
         value = value.strip()
+        # RFC 8461 section 3.1: sts-id = %s"id=", with no room for whitespace
+        # around the equals sign. A sender that follows the grammar finds no
+        # id in "id = abc" and ignores the record, as with "ID=". The version
+        # tag's spacing is settled before this runs.
+        if _spaced and key != "v":
+            issues.append(_make_issue(
+                "warning", f"Space around the equals sign in the MTA-STS '{_written}' tag",
+                f"The record writes '{part}'. RFC 8461 section 3.1 writes the tag as "
+                f"'{_written}=' with nothing around the equals sign. Many senders accept "
+                "the space, but one that follows the grammar exactly does not find the "
+                "tag and ignores the record.",
+                "A strict sender applies no MTA-STS policy for this domain.",
+                f"Remove the spaces: {_written}={value}",
+            ))
         # RFC 8461 section 3.1: sts-id = %s"id=", a case-sensitive string
         # (RFC 7405). The version tag's case is settled before this runs.
         if key == "id" and _written != "id":
@@ -640,9 +655,9 @@ def check_mta_sts(domain: str) -> Dict[str, Any]:
             result["issues"].append(_make_issue(
                 "error", "MTA-STS TXT record is malformed and will be ignored",
                 f"The TXT record at '_mta-sts.{domain}' is '{record}', but "
-                + ", and ".join(reasons) + ". RFC 8461 section 3.1 defines the "
-                "version tag as case sensitive with no space around the "
-                "equals sign, so senders discard this record.",
+                + ", and ".join(reasons) + ". RFC 8461 section 3.1 has the record "
+                "start with the version tag, case sensitive with no space around "
+                "the equals sign, so senders discard this record.",
                 "Senders ignore the record and deliver without the policy, "
                 "exactly as if MTA-STS were not configured.",
                 "Republish the record starting with exactly 'v=STSv1;'.",
@@ -683,13 +698,10 @@ def check_mta_sts(domain: str) -> Dict[str, Any]:
             except HostResolutionError as e:
                 if e.transient:
                     # The lookup did not complete, so this audit learned
-                    # nothing about the host. Same grade as a fetch timeout.
-                    result["issues"].append(_make_issue(
-                        "warning", f"Could not resolve mta-sts.{domain}",
-                        f"The address lookup for mta-sts.{domain} did not complete, "
-                        "so the policy file was not checked.", "",
-                        f"Run the audit again. If this repeats, check the DNS for mta-sts.{domain}.",
-                    ))
+                    # nothing about the host or the policy: Not checked,
+                    # the same as a read timeout (_policy_not_checked).
+                    _policy_not_checked(result, domain,
+                                        f"the address lookup for mta-sts.{domain} did not complete")
                 else:
                     # RFC 8461 section 3.3: senders fetch the policy over
                     # HTTPS from this host. With no address there is no
@@ -787,11 +799,8 @@ def check_mta_sts(domain: str) -> Dict[str, Any]:
                 f"Set up a web server at mta-sts.{domain} with HTTPS.",
             ))
         except requests.exceptions.Timeout:
-            result["issues"].append(_make_issue(
-                "warning", "Timeout fetching MTA-STS policy",
-                "The policy file server took too long.", "",
-                "Ensure the web server responds quickly.",
-            ))
+            _policy_not_checked(result, domain,
+                                f"the policy file at mta-sts.{domain} did not answer in time")
         except requests.exceptions.RequestException as e:
             result["issues"].append(_make_issue(
                 "warning", f"Error fetching policy: {str(e)[:200]}",
@@ -804,6 +813,13 @@ def check_mta_sts(domain: str) -> Dict[str, Any]:
         result["status"] = "error"
     elif "warning" in severities:
         result["status"] = "warning"
+    elif result.get("policy_not_checked"):
+        # The record was read and is fine, but the policy, which decides
+        # what senders do, was not: Not checked, not "Could be stronger".
+        # A problem found in the record itself still grades above.
+        result["status"] = "unavailable"
+        result["unavailable_reason"] = "policy_fetch_incomplete"
+        result["lookup_target"] = f"mta-sts.{domain}"
 
     for issue in result["issues"]:
         fix = issue.get("fix")
@@ -814,11 +830,31 @@ def check_mta_sts(domain: str) -> Dict[str, Any]:
     return result
 
 
+def _policy_not_checked(result: Dict[str, Any], domain: str, why: str) -> None:
+    """Record that the MTA-STS policy fetch did not complete.
+
+    Info, not a warning: nothing was learned about the policy, so it is not
+    a finding (CLAUDE.md, unavailable: "the lookup did not complete").
+    check_mta_sts turns the card Not checked when nothing else is wrong.
+    """
+    result["policy_not_checked"] = True
+    result["policy_not_checked_reason"] = why
+    result["issues"].append(_make_issue(
+        "info", "MTA-STS policy not checked",
+        f"The record was found, but {why}, so this audit did not read the policy.", "",
+        f"Run the audit again. If this repeats, check that https://mta-sts.{domain}"
+        "/.well-known/mta-sts.txt answers.",
+    ))
+
+
 # ============================================================
 # TLS-RPT VALIDATOR (RFC 8460)
 # ============================================================
 
 _TLSRPT_VALID_TAGS = {"v", "rua"}
+
+# draft-svg-tiny-ps-abrotman: a BIMI logo "SHOULD NOT exceed 32 kilobytes".
+BIMI_LOGO_MAX_BYTES = 32 * 1024
 
 
 def _tls_rpt_uri_problem(uri: str) -> Optional[Tuple[str, str, str]]:
@@ -859,8 +895,20 @@ def _validate_tls_rpt_record(record: str, domain: str = "") -> Tuple[Dict[str, s
                 "Tags must be in key=value format.", "", f"Fix the syntax of '{part}'."))
             continue
         key, _, value = part.partition("=")
+        _spaced = key != key.rstrip() or value != value.lstrip()
         key = key.strip().lower()
         value = value.strip()
+        # RFC 8460 section 3: tlsrpt-rua = %s"rua=", with no room for
+        # whitespace around the equals sign, so a sender that follows the
+        # grammar finds no rua in "rua = mailto:..." and sends no report.
+        if _spaced and key != "v":
+            issues.append(_make_issue("warning",
+                f"Space around the equals sign in the TLS-RPT '{key}' tag",
+                f"The record writes '{part}'. RFC 8460 section 3 writes the tag as "
+                f"'{key}=' with nothing around the equals sign. Many senders accept the "
+                "space, but one that follows the grammar exactly does not find the tag "
+                "and sends no report.", "",
+                f"Remove the spaces: {key}={value}"))
         if key in tags:
             issues.append(_make_issue("warning", f"Duplicate TLS-RPT tag: '{key}'",
                 f"'{key}' appears more than once.", "", "Remove the duplicate."))
@@ -947,9 +995,9 @@ def check_tls_rpt(domain: str) -> Dict[str, Any]:
             result["issues"].append(_make_issue(
                 "error", "TLS-RPT record is malformed and will be ignored",
                 f"The TXT record at '_smtp._tls.{domain}' is '{record}', but "
-                + ", and ".join(reasons) + ". RFC 8460 section 3 defines the "
-                "version tag as case sensitive with no space around the "
-                "equals sign, so sending mail servers discard this record and "
+                + ", and ".join(reasons) + ". RFC 8460 section 3 has the record "
+                "start with the version tag, case sensitive with no space around "
+                "the equals sign, so sending mail servers discard this record and "
                 "never generate a report.",
                 "No TLS reports are sent, and the silence is indistinguishable "
                 "from having nothing to report.",
@@ -1320,8 +1368,11 @@ def check_bimi(domain: str, dmarc_enforcing_override: Optional[bool] = None,
                 # cannot be fetched: the same grade as an HTTP error.
                 host = urlparse(result["logo_url"]).hostname or result["logo_url"]
                 if e.transient:
+                    # Nothing was learned about the logo, so this is not a
+                    # finding: info, and the card is graded on the record.
+                    result["logo_not_checked"] = True
                     result["issues"].append(_make_issue(
-                        "warning", f"Could not resolve {host}",
+                        "info", f"Logo not checked: the address lookup for {host} did not complete",
                         f"The address lookup for {host} did not complete, so the logo was not checked.",
                         "", "Run the audit again. If this repeats, check the DNS for the logo host.",
                     ))
@@ -1359,20 +1410,38 @@ def check_bimi(domain: str, dmarc_enforcing_override: Optional[bool] = None,
 
                     # Read up to 1MB for SVG validation
                     svg_bytes = bytearray()
+                    truncated = False
                     for chunk in resp.iter_content(chunk_size=8192):
                         svg_bytes.extend(chunk)
                         if len(svg_bytes) > 1_048_576:
+                            truncated = True
                             result["issues"].append(_make_issue(
                                 "warning", "BIMI logo exceeds 1MB",
-                                "The SVG file is larger than 1MB.",
-                                "Some mailbox providers will not fetch a logo this large, so it may not display.",
-                                "Reduce the SVG below 1MB. Removing embedded raster images and unused paths usually does it.",
+                                "The SVG file is larger than 1MB, so this audit stopped "
+                                "reading it and did not check its contents.",
+                                "Mailbox providers will not fetch a logo this large, so it will not display.",
+                                "Reduce the SVG below 32 KB. Removing embedded raster images and unused paths usually does it.",
                             ))
                             break
                     resp.close()
+                    result["logo_bytes"] = None if truncated else len(svg_bytes)
+                    # draft-svg-tiny-ps-abrotman: the file "SHOULD NOT exceed
+                    # 32 kilobytes", and mailbox providers apply that limit.
+                    if not truncated and len(svg_bytes) > BIMI_LOGO_MAX_BYTES:
+                        result["issues"].append(_make_issue(
+                            "warning", "BIMI logo is larger than 32 KB",
+                            f"The SVG file is {len(svg_bytes) // 1024} KB. The SVG Tiny PS "
+                            "profile says a BIMI logo should not exceed 32 KB, and mailbox "
+                            "providers apply that limit.",
+                            "Mailbox providers may refuse the logo, so it may not display.",
+                            "Reduce the SVG below 32 KB. Removing embedded raster images, "
+                            "comments, metadata and unused paths usually does it.",
+                        ))
 
-                    # Parse and validate SVG
-                    if svg_bytes:
+                    # Parse and validate SVG. Not when the read was cut
+                    # short: the parser would judge bytes this audit stopped
+                    # at, and a well-formed file read as invalid XML.
+                    if svg_bytes and not truncated:
                         try:
                             svg_text = svg_bytes.decode("utf-8", errors="replace")
                             root = ET.fromstring(svg_text)
