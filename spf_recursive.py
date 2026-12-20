@@ -18,6 +18,7 @@ Usage:
 import spf_syntax
 import dns.resolver
 import dns.exception
+import ipaddress
 import re
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -522,6 +523,11 @@ def open_authorizations(tree: Dict[str, Any]) -> List[Dict[str, Any]]:
             # Modifiers run after every mechanism (section 6.1).
             cost = 1 if mtype in ("a", "mx", "ptr", "exists", "include") else 0
             breadth = term_breadth(raw)
+            net = _pass_ip_network(raw)
+            if net is not None:
+                ranges.append({"net": net, "domain": node.get("domain", ""),
+                               "term": raw, "path": here,
+                               "lookups": spent + cost, "narrowed": narrowed})
             if breadth and not mech.get("void"):
                 found.append({"domain": node.get("domain", ""), "term": raw,
                               "breadth": breadth, "path": here,
@@ -540,8 +546,58 @@ def open_authorizations(tree: Dict[str, Any]) -> List[Dict[str, Any]]:
             pos = child.get("mech_pos")
             _walk(child, here, entry.get(pos, spent + 1), narrow_at.get(pos, narrowed))
 
+    ranges: List[Dict[str, Any]] = []
     _walk(tree, [], 0)
+    found.extend(_union_openings(ranges))
     return found
+
+
+def _pass_ip_network(term: str):
+    """The network a pass-qualified ip4: or ip6: term authorizes, else None."""
+    raw = (term or "").strip()
+    if raw[:1] in "-~?":
+        return None
+    low = raw.lstrip("+").lower()
+    if not low.startswith(("ip4:", "ip6:")):
+        return None
+    try:
+        net = ipaddress.ip_network(low[4:], strict=False)
+    except ValueError:
+        return None
+    if (net.version == 4) != low.startswith("ip4:"):
+        return None
+    return net
+
+
+def _union_openings(ranges: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Ranges that together cover every IPv4 or every IPv6 address.
+
+    term_breadth judges one term at a time, so ip4:0.0.0.0/1 ip4:128.0.0.0/1
+    read as two wide ranges. Together they pass every sender, the same
+    outcome as ip4:0.0.0.0/0. One entry per address family whose union of
+    pass-qualified ranges, merged with ipaddress.collapse_addresses, is the
+    whole space, unless a single term already opens that family.
+    """
+    out: List[Dict[str, Any]] = []
+    for version, whole in ((4, ipaddress.ip_network("0.0.0.0/0")),
+                           (6, ipaddress.ip_network("::/0"))):
+        fam = [r for r in ranges if r["net"].version == version]
+        if not fam or any(r["net"].prefixlen == 0 for r in fam):
+            continue
+        if list(ipaddress.collapse_addresses(r["net"] for r in fam)) != [whole]:
+            continue
+        paths = {tuple(r["path"]) for r in fam}
+        path = list(paths.pop()) if len(paths) == 1 else fam[0]["path"][:1]
+        domains = {r["domain"] for r in fam}
+        out.append({
+            "domain": domains.pop() if len(domains) == 1 else path[0],
+            "term": " ".join(r["term"] for r in fam),
+            "breadth": "all", "path": path,
+            "lookups": max(r["lookups"] for r in fam),
+            "narrowed": any(r["narrowed"] for r in fam),
+            "union": True,
+        })
+    return out
 
 
 def _parse_spf_mechanisms(spf_record: str) -> List[Dict[str, Any]]:
@@ -675,6 +731,8 @@ def _count_recursive(domain: str, visited: Set[str], depth: int = 0,
         return node
 
     node["record"] = spf_record
+    if lookup.get("jammed"):
+        node["jammed"] = lookup["jammed"]
     # The audited record's own terms are checked by the engine, in its own
     # words. A record reached through include or redirect was never checked
     # at all (#340), and RFC 7208 sections 5.2 and 6.1 make its permerror the
@@ -915,6 +973,9 @@ def count_spf_lookups(domain: str) -> Dict[str, Any]:
         "over_by": max(0, total - limit),
         "status": "pass",
         "record": tree.get("record"),
+        # What is published. "record" is the repaired text the walk read
+        # when two terms were run together.
+        "published_record": tree.get("jammed") or tree.get("record"),
         "chain": chain,
         "tree": tree,
         "summary": "",
@@ -1300,6 +1361,8 @@ def cli_verdict(result: Dict[str, Any]) -> str:
         if root.get("lookup_status") == SPF_INDETERMINATE:
             return "UNKNOWN (the lookup did not complete)"
         return "NO SPF RECORD"
+    if (result.get("tree") or {}).get("jammed"):
+        return "FAIL (two terms are joined with no space between them)"
     if result.get("status") == "fail":
         return "FAIL"
     if any(i.get("severity") == "error" for i in result.get("issues", [])):
@@ -1310,6 +1373,17 @@ def cli_verdict(result: Dict[str, Any]) -> str:
         return "FAIL (syntax error)"
     if any(o.get("breadth") == "all" for o in open_authorizations(result.get("tree") or {})):
         return "FAIL (authorizes every server)"
+    # The card's amber cases: weak but working.
+    tree = result.get("tree") or {}
+    ending, _ = effective_all(tree)
+    if ending == "?all":
+        return "WARN (?all tells receivers nothing)"
+    if ending == "":
+        return "WARN (no all mechanism, so unlisted servers get neutral)"
+    if terms_after_all(result["record"]):
+        return "WARN (terms after all are never evaluated)"
+    if any(o.get("breadth") == "wide" for o in open_authorizations(tree)):
+        return "WARN (authorizes a very wide range of addresses)"
     return str(result.get("status") or "").upper()
 
 
@@ -1321,7 +1395,7 @@ if __name__ == "__main__":
     print(f"\n{'='*60}")
     print(f"SPF Recursive Lookup Analysis: {domain}")
     print(f"{'='*60}")
-    print(f"\nRecord: {result['record']}")
+    print(f"\nRecord: {result.get('published_record') or result['record']}")
     print(f"\nTotal lookups: {result['total_lookups']} / {result['limit']}")
     print(f"Status: {cli_verdict(result)}")
     print(f"Summary: {result['summary']}")

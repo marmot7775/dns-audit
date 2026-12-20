@@ -72,6 +72,11 @@ def values_match(expect: str, found: str) -> bool:
             # duplicated tag breaks the record (#363).
             if not dns_tools.is_dmarc_version_tag(found):
                 return False
+            # Only WSP separates tags (RFC 9989 section 4.8). parse_tags
+            # strips a non-breaking space like any other, so a record the
+            # audit fails for one read as identical to its repair.
+            if any(not (" " <= c <= "~" or c == "\t") for c in found):
+                return False
             _names = [k for k, _ in plan_records.parse_tags(found)]
             if len(_names) != len(set(_names)):
                 return False
@@ -154,7 +159,14 @@ def check(domain: str, host: str, rtype: str, expect: Optional[str] = None,
                          "The name does not resolve yet. " + LAG_NOTE)}
     expect = expect or ""
     kind = _kind(expect)
-    same_kind = [f for f in found if kind and _kind(f) == kind]
+    # Counted the way receivers and the card count them: a record they
+    # discard (v=dmarc1, v=DMARC10, " v=spf1") is not a second record.
+    if kind == "v=dmarc1":
+        same_kind = [f for f in found if dns_tools.is_dmarc_version_tag(f)]
+    elif kind == "v=spf1":
+        same_kind = [f for f in found if dns_tools.is_spf_record(f)]
+    else:
+        same_kind = [f for f in found if kind and _kind(f) == kind]
     if kind in ("v=dmarc1", "v=spf1") and len(same_kind) > 1:
         return {**base, "state": "not_yet",
                 "note": f"{len(same_kind)} {kind[2:].upper().rstrip('1')} records are published at this "

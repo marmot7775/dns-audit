@@ -2705,6 +2705,26 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
     # "no SPF record".
     near_miss = [r for r in all_txt
                  if re.match(r"(?i)v=spf1[^\s\d]", r.strip()) and not is_spf_record(r)]
+    # The version is right but whitespace around it is not: a leading space
+    # or a tab after v=spf1. RFC 7208 section 4.5 discards these too.
+    bad_space = [r for r in all_txt
+                 if re.match(r"(?i)\s*v=spf1(\s|$)", r) and not is_spf_record(r)]
+    if not spf_records and bad_space:
+        result["status"] = "error"
+        result["malformed_record"] = bad_space[0]
+        _add_issue(
+            "error",
+            "SPF record published but not recognized",
+            "The record has a space or tab before v=spf1, or a tab instead of "
+            "a space after it. RFC 7208 section 4.5 requires the record to "
+            "start with exactly v=spf1 followed by a space, so receivers "
+            "discard it and see no SPF record.",
+            "Republish the record starting with v=spf1, with one ordinary "
+            "space between terms and no leading space or tab.",
+            business_risk_key="SPF_NO_RECORD",
+        )
+        return result
+
     if not spf_records and near_miss:
         result["status"] = "error"
         result["malformed_record"] = near_miss[0]
@@ -2775,6 +2795,18 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
         )
 
     # ── Step 3: Parse mechanisms and run syntax checks ──────────
+    # RFC 7208 section 12: only SP separates terms. A tab or other
+    # whitespace inside the record is a syntax error, so check_host()
+    # returns permerror.
+    if re.search(r"[^\S ]", record):
+        _add_syntax(
+            "SPF terms are separated by a tab or other whitespace, not a space",
+            "RFC 7208 allows only an ordinary space between SPF terms. A tab "
+            "or line break is a syntax error, so receivers return PermError "
+            "and SPF fails for all of this domain's mail.",
+            "Republish the record with one ordinary space between terms: "
+            + " ".join(record.split()),
+        )
     parts = record.split()
     all_mech = None
     include_count = 0
@@ -6086,10 +6118,17 @@ def _build_suggested_spf(current_spf: str, missing_includes: List[str],
          if t.lstrip(_SPF_QUALIFIERS).lower() == "all"),
         None,
     )
+    # The suggestion fixes the ending in the same record the card's fix
+    # text asks for: ?all says nothing about unlisted servers, and a record
+    # with no all gives them neutral (RFC 7208 section 4.7). Both become
+    # ~all, so the card, the plan text and the change set offer one record.
     if all_index is None:
-        rebuilt = terms + new_includes
+        rebuilt = terms + new_includes + ["~all"]
     else:
-        rebuilt = terms[:all_index] + new_includes + terms[all_index:]
+        ending = terms[all_index]
+        if ending.lower() == "?all":
+            ending = "~all"
+        rebuilt = terms[:all_index] + new_includes + [ending] + terms[all_index + 1:]
 
     suggested = " ".join(["v=spf1"] + rebuilt)
 
@@ -7260,6 +7299,8 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         # test on the top level missed vendors covered inside an include or
         # a redirect target and suggested adding them a second time.
         tree_names = _spf_tree_names(current_spf, raw_spf.get("spf_recursive"))
+        _spf_open = bool(raw_spf.get("open_terms")
+                         or (raw_spf.get("all_mechanism") or "").lower() in ("+all", "all"))
         missing_includes = []
         matched_vendors = []
         receiving_only_vendors: List[str] = []
@@ -7279,7 +7320,10 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             # a range it owns inside a flattened record, or a pass for one
             # of its addresses. allbirds.com publishes EasyDMARC's flattened
             # record and was told to check four services with EasyDMARC.
-            if _spf_signal_at(v, domain):
+            # An open record (+all, or a term that passes every address)
+            # passes every vendor, which says nothing about whether the
+            # record names it: the closing record would drop it (#449).
+            if _spf_signal_at(v, domain) and not _spf_open:
                 continue
             spf_inc = spf_include(v["name"])
             if spf_inc and not _vendor_in_spf_tree(v["name"], spf_inc, tree_names):
@@ -7384,6 +7428,9 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                         f"depending on the order of the record. Free up lookups before adding it. " + ARTICLE_SPF_LOOKUPS
                     )
                 elif not count_unknown:
+                    # The plan's closing record for +all keeps these (#449).
+                    check["detected_includes"] = list(missing_includes)
+                    check["detected_senders"] = list(matched_vendors)
                     # Build suggested record from the operator's own terms, so
                     # ip4, a, mx and exists survive alongside the new includes.
                     #
@@ -7423,6 +7470,7 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                         None,
                     )
                     if suggested:
+                        check["suggested_record"] = suggested
                         vendor_hint += (
                             f"<br><br><strong>Suggested SPF record:</strong><br>"
                             f"<code>{_e(suggested)}</code>"

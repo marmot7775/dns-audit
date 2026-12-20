@@ -283,7 +283,22 @@ def test_a_broken_include_keeps_its_wording(audit):
     ("v=spf1 foo:bar -all", None, "FAIL (syntax error)"),
     ("v=spf1 ip4:192.0.2.1 +all", None, "FAIL (authorizes every server)"),
     ("v=spf1 mx -all", None, "PASS"),
+    # The card's verdicts for these, which the command line called PASS.
+    ("v=spf1 ip4:192.0.2.1include:_spf.x.test -all",
+     {"_spf.x.test": {"TXT": ["v=spf1 ip4:192.0.2.2 -all"]}},
+     "FAIL (two terms are joined with no space between them)"),
+    ("v=spf1 ip4:0.0.0.0/1 ip4:128.0.0.0/1 -all", None, "FAIL (authorizes every server)"),
+    ("v=spf1 ip4:192.0.2.1 -all ip4:192.0.2.2", None, "WARN (terms after all are never evaluated)"),
+    ("v=spf1 ip4:192.0.2.1 ?all", None, "WARN (?all tells receivers nothing)"),
+    ("v=spf1 ip4:192.0.2.1", None, "WARN (no all mechanism, so unlisted servers get neutral)"),
 ])
 def test_the_cli_verdict_agrees_with_the_card(audit_zone, spf, extra, expected):
     result = audit_zone(_zone(spf, extra), lambda: spf_recursive.count_spf_lookups(D))
     assert spf_recursive.cli_verdict(result) == expected
+
+
+def test_the_cli_shows_the_published_record_not_the_repaired_one(audit_zone):
+    spf = "v=spf1 ip4:192.0.2.1include:_spf.x.test -all"
+    result = audit_zone(_zone(spf, {"_spf.x.test": {"TXT": ["v=spf1 ip4:192.0.2.2 -all"]}}),
+                        lambda: spf_recursive.count_spf_lookups(D))
+    assert result["published_record"] == spf

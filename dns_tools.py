@@ -507,9 +507,11 @@ def is_spf_record(record: str) -> bool:
     """RFC 7208 section 4.5: exactly "v=spf1", then a space or the end.
 
     Case insensitive, since RFC 7208 writes the version as a plain literal.
-    A prefix match accepted "v=spf10 ..." as SPF.
+    A prefix match accepted "v=spf10 ..." as SPF. Read on the published text,
+    never stripped: a leading space or a tab after the version makes
+    receivers discard the record (pyspf matches ``^v=spf1$|^v=spf1 ``).
     """
-    return re.match(r"v=spf1(?:\s|$)", (record or "").strip(), re.IGNORECASE) is not None
+    return re.match(r"v=spf1(?: |$)", record or "", re.IGNORECASE) is not None
 
 
 def mta_sts_version_deviations(record: str) -> Optional[List[str]]:

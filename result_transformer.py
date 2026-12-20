@@ -1810,10 +1810,23 @@ def _attach_plan_records(items: List[Dict], check_map: Dict[str, Dict], domain: 
                     spf["record"], _open[0].get("term") if _open else None)
                 for _o in _open[1:]:
                     fixed = fixed and plan_records.spf_close(fixed, _o.get("term"))
+            # Senders this audit detected and the record does not name keep
+            # passing once +all is gone, so they go in ahead of the all.
+            _keep = [i for i in spf.get("detected_includes") or []
+                     if fixed and i.lower() not in fixed.lower().split()]
+            if fixed and _keep:
+                _t = fixed.split()
+                _at = next((k for k, t in enumerate(_t) if plan_records._is_all(t)), len(_t))
+                fixed = " ".join(_t[:_at] + _keep + _t[_at:])
             if fixed:
-                recs.append(R("replace", "TXT", domain, fixed, note=(
-                    "Before you publish, check every service that sends as you is in the "
-                    "record: mail from a server it does not list will fail SPF.")))
+                _named = spf.get("detected_senders") or []
+                _note = ("Before you publish, check every service that sends as you is in the "
+                         "record: mail from a server it does not list will fail SPF.")
+                if _keep and _named:
+                    _note = (f"This record adds {' '.join(_keep)} for "
+                             f"{', '.join(_named)}, which this audit found sending as you. "
+                             + _note)
+                recs.append(R("replace", "TXT", domain, fixed, note=_note))
             else:
                 recs.append(R("replace", "TXT", domain, value_from=(
                     "You: no exact record can be offered, because taking out what opens "
@@ -1826,7 +1839,13 @@ def _attach_plan_records(items: List[Dict], check_map: Dict[str, Dict], domain: 
                 "each service you no longer use, or ask a sender for a narrower include. "
                 "The value depends on which services you keep.")))
         elif kind == "card_fix" and proto == "SPF" and spf.get("record"):
-            if re.search(r"(^|\s)\?all\b", spf["record"], re.I):
+            if spf.get("suggested_record"):
+                # The card's own suggestion: the detected senders added and
+                # the ending fixed, in one record.
+                recs.append(R("replace", "TXT", domain, spf["suggested_record"], note=(
+                    "The record the SPF card suggests: your published terms, the "
+                    "services this audit found sending as you, and ~all at the end.")))
+            elif plan_records._first_all(spf["record"]) == "?all":
                 recs.append(R("replace", "TXT", domain,
                               plan_records.spf_replace_all(spf["record"], "~"), note=(
                                   "?all tells receivers nothing. ~all marks mail from servers "
@@ -7320,7 +7339,9 @@ def _build_spf_deep_analysis(raw: Dict) -> Optional[Dict]:
             mech_type = "ptr"
             cost = 1
             has_ptr = True
-        elif part.lower() in ("-all", "~all", "+all", "?all"):
+        elif p_lower == "all":
+            # A bare all carries the default qualifier + (RFC 7208 section
+            # 4.6.2), so it is +all.
             all_mechanism = part
             continue
         else:
@@ -7337,10 +7358,17 @@ def _build_spf_deep_analysis(raw: Dict) -> Optional[Dict]:
     # All-mechanism analysis
     all_explanation = ""
     all_severity = "info"
+    _all_norm = None
     if all_mechanism:
-        all_explanation = _ALL_EXPLANATIONS.get(all_mechanism.lower(),
+        _all_norm = all_mechanism.lower()
+        if _all_norm == "all":
+            _all_norm = "+all"
+        all_explanation = _ALL_EXPLANATIONS.get(_all_norm,
                                                  f"Unknown all mechanism: {all_mechanism}")
-        if all_mechanism.lower() == "+all":
+        if all_mechanism.lower() == "all":
+            all_explanation = ("A bare all has the default qualifier +, so it is +all. "
+                               + all_explanation)
+        if _all_norm == "+all":
             all_severity = "critical"
     elif any(m["type"] == "redirect" for m in mechanisms):
         # RFC 7208 section 6.1: with no all mechanism, redirect= hands the
@@ -7366,11 +7394,12 @@ def _build_spf_deep_analysis(raw: Dict) -> Optional[Dict]:
             "text": "The ptr mechanism is deprecated in RFC 7208. Slow, unreliable, stresses DNS infrastructure. Replace with explicit ip4: or ip6: mechanisms.",
         })
 
-    if all_mechanism and all_mechanism.lower() == "+all":
+    if _all_norm == "+all":
         misconfigs.append({
             "level": "critical",
             "title": "Open SPF (+all)",
-            "text": "+all authorizes every server on the internet to send as your domain, so SPF passes for anyone.",
+            "text": ("A bare all means +all. " if all_mechanism.lower() == "all" else "")
+            + "+all authorizes every server on the internet to send as your domain, so SPF passes for anyone.",
         })
 
     # Check for broad IP ranges
