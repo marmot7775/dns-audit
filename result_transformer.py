@@ -30,7 +30,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime, timezone
 from html import escape as _e
 
-from dkim_formatter import analyze_dkim_key_strength, dkim_record_problems, parse_dkim_tags
+from dkim_formatter import (MAX_RSA_VERIFY_BITS, analyze_dkim_key_strength,
+                            dkim_record_problems, dkim_reserved_for_tls_reports,
+                            parse_dkim_tags)
 from spf_recursive import (is_broad_range, lookup_count_text, lookup_ratio_text,
                            spf_lookup_band)
 import plan_records
@@ -7475,11 +7477,15 @@ def _split_dkim_selectors(found: List[Dict]) -> Tuple[List[Dict], List[Dict]]:
     """Split discovered selectors into live keys and revoked (empty p=) ones.
 
     Called before anything counts or grades keys, so "3 selectors found"
-    cannot turn out to mean three retired ones.
+    cannot turn out to mean three retired ones. A key reserved for signing
+    TLS reports (s=tlsrpt, RFC 8460 section 3) is in neither list: it is not
+    a mail key, so it is not counted, graded or held against the domain.
     """
     live: List[Dict] = []
     revoked: List[Dict] = []
     for sel in found or []:
+        if dkim_reserved_for_tls_reports(sel.get("record", "") or ""):
+            continue
         analysis = analyze_dkim_key_strength(sel.get("record", "") or "")
         (revoked if analysis.get("reason") == "revoked" else live).append(sel)
     return live, revoked
@@ -7847,6 +7853,15 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
             {"type": "info", "text": _DKIM_NOT_ENUMERABLE},
         ]
         _unknown_details.extend(dict(d) for d in _DKIM_HOW_TO_SETTLE)
+        # A key reserved for TLS reports was found but is not a mail key, so
+        # "no public key found" alone would contradict what the zone shows.
+        for _tls_sel in [sel.get("selector", "unknown") for sel in found
+                         if dkim_reserved_for_tls_reports(sel.get("record", "") or "")]:
+            _unknown_details.insert(1, {
+                "type": "info",
+                "text": (f"{_tls_sel}: key reserved for signing TLS reports (s=tlsrpt, "
+                         "RFC 8460), so receivers checking mail skip it. It is not a mail key."),
+            })
         for issue in raw.get("issues", []):
             _unknown_details.append(_issue_to_detail(issue))
         if discovery_truncated:
@@ -7944,8 +7959,19 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
     version_order_keys = []
     unknown_type_keys = []
     no_email_keys = []
+    # RSA keys over 4096 bits (RFC 8301 section 3.2: verifiers only MAY
+    # validate them), bare RSAPublicKey keys some verifiers cannot read, and
+    # Ed25519 keys in the SPKI wrapper with the raw key to publish instead.
+    oversized_keys: List[Tuple[str, int]] = []
+    pkcs1_keys = []
+    ed25519_wrapped_keys: List[Tuple[str, str]] = []
+    # Keys reserved for signing TLS reports: listed, never graded.
+    tlsrpt_keys = [sel.get("selector", "unknown") for sel in found
+                   if dkim_reserved_for_tls_reports(sel.get("record", "") or "")]
     risks_called_out = set()
     for sel in found:
+        if dkim_reserved_for_tls_reports(sel.get("record", "") or ""):
+            continue
         selector = sel.get("selector", "unknown")
         sel_record = sel.get("record", "")
         # One rule with the key table and the vendor panel (_key_provider):
@@ -7999,6 +8025,8 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
                 risks_called_out.add(risk_key)
             details.append(invalid_detail)
             invalid_keys.append(selector)
+            if key_analysis.get("raw_key"):
+                ed25519_wrapped_keys.append((selector, key_analysis["raw_key"]))
         elif strength == "weak" and bits and bits < 1024:
             # RFC 8301 section 3.2: verifiers MUST NOT treat a signature from
             # an RSA key under 1024 bits as valid, so this one fails today.
@@ -8020,6 +8048,15 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
                 weak_detail["business_risk"] = BUSINESS_RISK.get("DKIM_WEAK_KEY")
             details.append(weak_detail)
             weak_keys.append((selector, bits))
+        elif strength == "strong" and key_analysis.get("key_type") == "RSA" and bits > MAX_RSA_VERIFY_BITS:
+            details.append({
+                "type": "warning",
+                "text": (f"{selector}: {bits}-bit RSA key{vendor_str}. Some receivers cannot "
+                         f"verify keys above {MAX_RSA_VERIFY_BITS} bits: RFC 8301 requires them "
+                         f"to handle {MAX_RSA_VERIFY_BITS} at most, so signatures made with "
+                         "this key can fail there."),
+            })
+            oversized_keys.append((selector, bits))
         elif strength == "strong":
             details.append({
                 "type": "good",
@@ -8030,6 +8067,15 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
                 "type": "info",
                 "text": f"{selector}: key found{vendor_str}"
             })
+        if key_analysis.get("key_format") == "pkcs1":
+            details.append({
+                "type": "warning",
+                "text": (f"{selector}: the key is published as a bare RSAPublicKey. RFC 6376 "
+                         "allows that form, but some receivers read only the "
+                         "SubjectPublicKeyInfo form most providers publish, so signatures "
+                         "made with this key can fail there."),
+            })
+            pkcs1_keys.append(selector)
 
         # Key record settings that change what a receiver does with the key,
         # all read from one parse of the record (dkim_formatter). Each RFC
@@ -8121,6 +8167,13 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
         for sel in live if sel.get("record")
     )
 
+    for _tls_sel in tlsrpt_keys:
+        details.append({
+            "type": "info",
+            "text": (f"{_tls_sel}: key reserved for signing TLS reports (s=tlsrpt, RFC 8460), "
+                     "so receivers checking mail skip it. It is not a mail key and not a fault."),
+        })
+
     details.append({"type": "info", "text": f"Tested {_sel_count}"})
 
     if raw.get("timeout_note"):
@@ -8142,7 +8195,7 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
 
     # Status
     status = "pass"
-    if weak_keys or test_mode_keys or version_order_keys:
+    if weak_keys or test_mode_keys or version_order_keys or oversized_keys or pkcs1_keys:
         status = "warn"
     if (invalid_keys or sha1_only_keys or duplicate_tag_keys or bad_version_keys
             or unknown_type_keys or no_email_keys or too_small_keys):
@@ -8194,6 +8247,12 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
     fix = None
     if raw.get("syntax_errors"):
         fix = _first_fix(raw.get("syntax_errors", []))
+    elif ed25519_wrapped_keys:
+        fix = " ".join(
+            f"Republish <strong>{_e(sel)}</strong> with the raw Ed25519 key, "
+            f"<strong>p={_e(raw_key)}</strong>, in place of the SubjectPublicKeyInfo form."
+            for sel, raw_key in ed25519_wrapped_keys
+        ) + " RFC 8463 publishes the raw 32-byte key, and the other tags stay as they are."
     elif duplicate_tag_keys:
         fix = (
             f"Republish <strong>{_e(', '.join(duplicate_tag_keys))}</strong> with each tag "
@@ -8228,6 +8287,19 @@ def _transform_dkim_card(raw: Dict, domain: str, has_mx: bool = True, non_mail: 
             "reject signatures from RSA keys under 1024 bits (RFC 8301), so mail signed "
             "with " + ("this key" if len(too_small_keys) == 1 else "these keys")
             + " fails DKIM today. Your email provider's DKIM setup page generates the new key."
+        )
+    elif oversized_keys:
+        _big = ", ".join(f"{sel} ({bits}-bit)" for sel, bits in oversized_keys)
+        fix = (
+            f"Replace <strong>{_e(_big)}</strong> with a 2048-bit RSA key. Receivers only "
+            f"have to verify keys up to {MAX_RSA_VERIFY_BITS} bits (RFC 8301), and some do "
+            "not go further. Your email provider's DKIM setup page generates the new key."
+        )
+    elif pkcs1_keys:
+        fix = (
+            f"Republish <strong>{_e(', '.join(pkcs1_keys))}</strong> in the "
+            "SubjectPublicKeyInfo form, the one that starts MIIB or MIIC in base64. "
+            "Your email provider's DKIM setup page gives the key in that form."
         )
     elif version_order_keys:
         fix = (
@@ -8398,6 +8470,11 @@ def _build_dkim_key_analysis(raw: Dict) -> Optional[Dict]:
         elif key_type.lower() == "ed25519":
             rating = "green"
             rating_label = "Ed25519. Not every receiver verifies it, so sign with an RSA key as well."
+        elif bits > MAX_RSA_VERIFY_BITS:
+            rating = "amber"
+            rating_label = (f"Over {MAX_RSA_VERIFY_BITS} bits. Receivers only have to verify keys "
+                            f"up to {MAX_RSA_VERIFY_BITS} bits (RFC 8301), so some cannot use it.")
+            all_strong = False
         elif bits >= 2048:
             rating = "green"
             rating_label = "Meets current security recommendations."
@@ -8441,6 +8518,17 @@ def _build_dkim_key_analysis(raw: Dict) -> Optional[Dict]:
             rating = "red"
             rating_label = _unusable
             all_strong = False
+        if (not _unusable and strength != "invalid"
+                and key_analysis.get("key_format") == "pkcs1" and rating == "green"):
+            rating = "amber"
+            rating_label = ("Bare RSAPublicKey form. Some receivers read only the "
+                            "SubjectPublicKeyInfo form, so publish that one.")
+            all_strong = False
+        _tls_reports_key = dkim_reserved_for_tls_reports(sel_record)
+        if _tls_reports_key and strength != "invalid":
+            # Not a mail key, so neither a strength nor a fault for mail.
+            rating = "neutral"
+            rating_label = "Reserved for signing TLS reports (s=tlsrpt, RFC 8460). Mail verifiers skip it."
 
         # Parse DKIM record tags
         dkim_tags = []
@@ -8485,6 +8573,8 @@ def _build_dkim_key_analysis(raw: Dict) -> Optional[Dict]:
         # the shared rotation_guidance text below.
         if key_revoked:
             rotation_status = "Revoked"
+        elif _tls_reports_key and strength != "invalid":
+            rotation_status = "Current"
         elif strength == "invalid" or _unusable or (
                 strength == "weak" and 0 < bits < 1024):
             rotation_status = "Replace"

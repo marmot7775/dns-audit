@@ -52,11 +52,12 @@ def _rsa_record(bits):
 
 
 def _ed25519_record():
-    spki = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes(
-        encoding=serialization.Encoding.DER,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    # RFC 8463 section 4.2: p= carries the raw 32-byte key.
+    raw = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
     )
-    return "v=DKIM1; k=ed25519; p=" + base64.b64encode(spki).decode("ascii")
+    return "v=DKIM1; k=ed25519; p=" + base64.b64encode(raw).decode("ascii")
 
 
 # Generating RSA keys is the slow part, so each size is built once.

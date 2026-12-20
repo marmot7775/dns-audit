@@ -11,8 +11,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import base64
 import re
 
-# RFC 8463 section 3: the Ed25519 public key is 32 raw bytes. Some generators
-# publish the 44-byte DER SubjectPublicKeyInfo wrapper around it instead.
+# RFC 8463 section 4.2: the Ed25519 public key is published as its 32 raw
+# bytes. Some generators publish the 44-byte DER SubjectPublicKeyInfo wrapper
+# around it instead, which verifiers that follow the RFC reject.
 ED25519_RAW_LEN = 32
 ED25519_SPKI_LEN = 44
 
@@ -33,69 +34,90 @@ ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
 
 def _decode_rsa_key_bits(b64_data: str) -> Optional[int]:
-    """Decode an RSA SubjectPublicKeyInfo DER blob and return the modulus bit length.
+    """The modulus bit length of an RSA public key, or None. See _decode_rsa_key."""
+    decoded = _decode_rsa_key(b64_data)
+    return decoded[0] if decoded else None
+
+
+def _decode_rsa_key(b64_data: str) -> Optional[Tuple[int, str]]:
+    """Decode an RSA public key and return (modulus bit length, form).
+
+    form is "spki" for the DER SubjectPublicKeyInfo most generators publish,
+    or "pkcs1" for a bare RSAPublicKey, SEQUENCE { INTEGER n, INTEGER e }.
+    RFC 6376 section 3.6.1 names the RSAPublicKey for k=rsa; verifiers
+    differ on which forms they read (dkimpy tries SPKI and then the bare
+    form), so the caller warns on pkcs1 rather than failing it.
 
     Every declared ASN.1 length is checked against the bytes actually
     present. A DER length header is a claim, not a guarantee: a TXT value
     truncated by a DNS provider still carries the original header, so
     trusting mod_len alone reports a 60-character fragment of a 2048-bit key
     as a healthy 2048-bit key while every signature it made fails.
+
+    The size is the modulus's real bit length (RFC 8301 section 3.2 counts
+    bits). A byte count times eight graded a 1020-bit modulus, which fills
+    128 bytes, as 1024 bits and so as a key receivers accept.
     """
     try:
         raw = base64.b64decode(b64_data)
     except Exception:
         return None
-
     try:
         if raw[0] != 0x30:
             return None
-        idx = 1
-        idx, _ = _asn1_length(raw, idx)
-
-        # Skip algorithm identifier SEQUENCE
-        if raw[idx] != 0x30:
+        idx, outer_len = _asn1_length(raw, 1)
+        if idx + outer_len > len(raw):
             return None
-        idx += 1
-        idx, algo_len = _asn1_length(raw, idx)
-        if idx + algo_len > len(raw):
-            return None
-        idx += algo_len
-
-        # BIT STRING
-        if raw[idx] != 0x03:
-            return None
-        idx += 1
-        idx, bs_len = _asn1_length(raw, idx)
-        if idx + bs_len > len(raw):
-            return None
-        idx += 1  # skip unused-bits byte
-
-        # Inner SEQUENCE
-        if raw[idx] != 0x30:
-            return None
-        idx += 1
-        idx, seq_len = _asn1_length(raw, idx)
-        if idx + seq_len > len(raw):
-            return None
-
-        # First INTEGER = modulus
-        if raw[idx] != 0x02:
-            return None
-        idx += 1
-        idx, mod_len = _asn1_length(raw, idx)
-        if idx + mod_len > len(raw):
-            return None
-
-        # Leading zero byte for positive integers
-        if raw[idx] == 0x00:
-            mod_len -= 1
-
-        if mod_len <= 0:
-            return None
-
-        return mod_len * 8
+        if raw[idx] == 0x30:
+            # SubjectPublicKeyInfo: AlgorithmIdentifier, then a BIT STRING
+            # wrapping the RSAPublicKey.
+            idx += 1
+            idx, algo_len = _asn1_length(raw, idx)
+            if idx + algo_len > len(raw):
+                return None
+            idx += algo_len
+            if raw[idx] != 0x03:
+                return None
+            idx += 1
+            idx, bs_len = _asn1_length(raw, idx)
+            if idx + bs_len > len(raw):
+                return None
+            idx += 1  # skip unused-bits byte
+            bits = _rsa_public_key_bits(raw, idx)
+            return (bits, "spki") if bits else None
+        if raw[idx] == 0x02:
+            # Bare RSAPublicKey: the outer SEQUENCE holds the modulus directly.
+            bits = _rsa_public_key_bits(raw, 0)
+            return (bits, "pkcs1") if bits else None
+        return None
     except (IndexError, ValueError):
         return None
+
+
+def _rsa_public_key_bits(raw: bytes, idx: int) -> Optional[int]:
+    """Modulus bit length of the RSAPublicKey SEQUENCE starting at idx."""
+    if raw[idx] != 0x30:
+        return None
+    idx += 1
+    idx, seq_len = _asn1_length(raw, idx)
+    if idx + seq_len > len(raw):
+        return None
+    if raw[idx] != 0x02:
+        return None
+    idx += 1
+    idx, mod_len = _asn1_length(raw, idx)
+    if mod_len <= 0 or idx + mod_len > len(raw):
+        return None
+    # The exponent INTEGER has to follow: a key cut off after the modulus
+    # does not decode at a receiver either.
+    exp_at = idx + mod_len
+    if exp_at >= len(raw) or raw[exp_at] != 0x02:
+        return None
+    _exp_idx, exp_len = _asn1_length(raw, exp_at + 1)
+    if exp_len <= 0 or _exp_idx + exp_len > len(raw):
+        return None
+    bits = int.from_bytes(raw[idx:idx + mod_len], "big").bit_length()
+    return bits or None
 
 
 def _asn1_length(data: bytes, idx: int) -> Tuple[int, int]:
@@ -176,6 +198,10 @@ _QUOTE_CHARS = "\"'\u201c\u201d\u2018\u2019"
 # RFC 8301 section 3.2: verifiers MUST NOT consider signatures using RSA keys
 # of less than 1024 bits as valid.
 MIN_RSA_BITS = 1024
+# RFC 8301 section 3.2: verifiers MUST be able to validate keys of 1024 to
+# 4096 bits and only MAY validate larger ones, so a larger key can fail at
+# some receivers.
+MAX_RSA_VERIFY_BITS = 4096
 
 
 # More than one key record at one selector name. Said on the named-selector
@@ -227,6 +253,10 @@ def dkim_key_usable(dkim_record: str) -> bool:
     analysis = analyze_dkim_key_strength(dkim_record)
     if analysis["status"] == "invalid":
         return False
+    if dkim_reserved_for_tls_reports(dkim_record):
+        # Not broken, but not a mail key either: no mail signature is
+        # verified against it.
+        return False
     if analysis["key_type"] == "RSA" and 0 < analysis["key_bits"] < MIN_RSA_BITS:
         return False
     problems = dkim_record_problems(dkim_record)
@@ -235,6 +265,22 @@ def dkim_key_usable(dkim_record: str) -> bool:
                 or problems["unknown_key_type"] is not None
                 or problems["excludes_email"] is not None
                 or problems["hashes"] is not None)
+
+
+def dkim_reserved_for_tls_reports(dkim_record: str) -> bool:
+    """True when s= names tlsrpt and neither email nor *.
+
+    RFC 8460 section 3 registers the service type "tlsrpt" for the key that
+    signs TLS reports sent by mail. Such a key belongs to that service: mail
+    verifiers skip it on purpose (RFC 6376 section 3.6.1), and it is neither
+    a broken mail key nor one to tell the operator to open up to email.
+    """
+    for key, value in parse_dkim_tags(dkim_record):
+        if key == "s":
+            services = [s.strip().lower() for s in value.split(":")]
+            return ("tlsrpt" in services and "email" not in services
+                    and "*" not in services)
+    return False
 
 
 def dkim_record_problems(dkim_record: str) -> Dict:
@@ -250,7 +296,9 @@ def dkim_record_problems(dkim_record: str) -> Dict:
       unknown_key_type   the k= value when it is not rsa or ed25519
                       (section 3.6.1: unrecognized key types are ignored)
       excludes_email  the s= value when it lists neither email nor *
-                      (section 3.6.1: a verifier ignores the record)
+                      (section 3.6.1: a verifier ignores the record). Not
+                      set for a key reserved for TLS reports, which is not
+                      meant for mail (dkim_reserved_for_tls_reports)
       test_mode       t= includes the y flag
       hashes          the h= value when it lists no sha256 (RFC 8301)
     Key type and service type names are compared case insensitively, so a
@@ -280,7 +328,8 @@ def dkim_record_problems(dkim_record: str) -> Dict:
         problems["unknown_key_type"] = first["k"]
     if "s" in first:
         services = [s.strip().lower() for s in first["s"].split(":")]
-        if "email" not in services and "*" not in services:
+        if ("email" not in services and "*" not in services
+                and "tlsrpt" not in services):
             problems["excludes_email"] = first["s"]
     if "t" in first:
         problems["test_mode"] = "y" in [f.strip().lower() for f in first["t"].split(":")]
@@ -303,13 +352,18 @@ def analyze_dkim_key_strength(dkim_record: str) -> Dict:
     rather than assuming a revocation. A fourth reason, 'malformed', is a p=
     with characters base64 does not have: junk inside the key, or quotation
     marks published as part of the value.
+
+    'key_format' is "spki" or "pkcs1" for an RSA key that decodes (the
+    caller warns on the bare RSAPublicKey form), else None. 'raw_key' is set
+    on an Ed25519 key published in the SPKI wrapper: the raw key to publish.
     """
     result = {
         'key_type': 'Unknown',
         'key_bits': 0,
         'status': 'unknown',
         'warning': None,
-        'reason': None
+        'reason': None,
+        'key_format': None,
     }
 
     # Extract public key data first (may be empty). Per RFC 6376 §3.6.1, an
@@ -358,22 +412,37 @@ def analyze_dkim_key_strength(dkim_record: str) -> Dict:
     # The key data is decoded, not assumed. Returning 256 bits on the presence
     # of the k= tag alone graded four bytes of junk as a healthy key, which is
     # the same defect the RSA path was fixed for: a DER length header, or here a
-    # k= tag, is a claim about what follows, not a guarantee. RFC 8463 section 3
-    # publishes the Ed25519 public key as the 32 raw bytes; some generators
-    # publish the 44-byte SPKI wrapper instead, so both are accepted, the
-    # wrapper on its actual header rather than on its length.
+    # k= tag, is a claim about what follows, not a guarantee. RFC 8463 section 4.2
+    # publishes the Ed25519 public key as the 32 raw bytes. Some generators
+    # publish the 44-byte SPKI wrapper instead. It is recognized on its actual
+    # header rather than on its length, and failed with the raw key to publish.
     if _tag_value(dkim_record, 'k') == 'ed25519':
         result['key_type'] = 'Ed25519'
         try:
             raw_bytes = base64.b64decode(key_data, validate=False)
         except Exception:
             raw_bytes = b''
-        if len(raw_bytes) == ED25519_RAW_LEN or (
-            len(raw_bytes) == ED25519_SPKI_LEN
-            and raw_bytes.startswith(ED25519_SPKI_PREFIX)
-        ):
+        if len(raw_bytes) == ED25519_RAW_LEN:
             result['key_bits'] = 256
             result['status'] = 'strong'
+            return result
+        if (len(raw_bytes) == ED25519_SPKI_LEN
+                and raw_bytes.startswith(ED25519_SPKI_PREFIX)):
+            # RFC 8463 section 4.2 publishes the raw key. Verifiers such as
+            # dkimpy pass p= to an Ed25519 library that takes exactly 32
+            # bytes and reject the wrapper, so the key is unusable there.
+            # The raw key is the wrapper's last 32 bytes, so say what to
+            # publish instead.
+            raw_key = base64.b64encode(
+                raw_bytes[len(ED25519_SPKI_PREFIX):]).decode('ascii')
+            result['status'] = 'invalid'
+            result['reason'] = 'undecodable'
+            result['raw_key'] = raw_key
+            result['warning'] = (
+                'Ed25519 key published in the SubjectPublicKeyInfo wrapper. '
+                'RFC 8463 has p= carry the raw 32-byte key, and verifiers that '
+                f'follow it reject this one. Publish p={raw_key}'
+            )
             return result
         # A record that says ed25519 but carries RSA key data is a type
         # mismatch, not an odd size.
@@ -399,16 +468,17 @@ def analyze_dkim_key_strength(dkim_record: str) -> Dict:
     # RSA (default key type per RFC 6376)
     result['key_type'] = 'RSA'
 
-    # Decode the DER SubjectPublicKeyInfo to get the real modulus bit
-    # length. Guessing from base64 string length is unreliable: a real
-    # 1024-bit key's SPKI is 216 base64 chars, not ~172.
-    key_bits = _decode_rsa_key_bits(key_data)
-    if key_bits is None:
+    # Decode the DER key to get the real modulus bit length. Guessing from
+    # base64 string length is unreliable: a real 1024-bit key's SPKI is 216
+    # base64 chars, not ~172.
+    decoded = _decode_rsa_key(key_data)
+    if decoded is None:
         result['status'] = 'invalid'
         result['reason'] = 'undecodable'
         result['warning'] = 'Could not decode RSA public key'
         return result
 
+    key_bits, result['key_format'] = decoded
     result['key_bits'] = key_bits
     if key_bits < 2048:
         result['status'] = 'weak'

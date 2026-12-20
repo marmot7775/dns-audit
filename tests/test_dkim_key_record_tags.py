@@ -124,7 +124,9 @@ def test_unknown_key_type_fails_with_a_critical_row(key_type):
     assert key["rating"] == "red" and key["key_type"] == key_type
 
 
-@pytest.mark.parametrize("service", ["tlsrpt", "web:other"])
+# s=tlsrpt alone is a key reserved for TLS reports, not a broken mail key:
+# tests/test_dkim_tlsrpt_service_key.py.
+@pytest.mark.parametrize("service", ["other", "web:other"])
 def test_service_type_without_email_fails_with_a_critical_row(service):
     card = _card(f"v=DKIM1; k=rsa; s={service}; p={P}")
     assert card["status"] == "fail"
@@ -196,7 +198,7 @@ PATH_RECORDS = {
     "bad version": f"v=DKIM2; k=rsa; p={P}",
     "version not first": f"k=rsa; v=DKIM1; p={P}",
     "unknown key type": f"v=DKIM1; k=dsa; p={P}",
-    "no email service": f"v=DKIM1; k=rsa; s=tlsrpt; p={P}",
+    "no email service": f"v=DKIM1; k=rsa; s=other; p={P}",
     "repeated tag": f"v=DKIM1; k=rsa; k=rsa; p={P}",
 }
 
