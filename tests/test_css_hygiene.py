@@ -109,9 +109,10 @@ def test_css_uses_one_mobile_breakpoint_at_640px():
 def test_important_only_where_specificity_cannot_win():
     css = _css()
     lines = [line.strip() for line in css.splitlines() if "!important" in line]
-    # reduced motion (6), print (2), and the progress bar whose width app.js
+    # reduced motion (8, two of them the delays app.js writes inline for the
+    # staggered steps), print (2), and the progress bar whose width app.js
     # writes as an inline style (1)
-    assert len(lines) == 9, lines
+    assert len(lines) == 11, lines
     assert "width: 100% !important;" in lines
 
 

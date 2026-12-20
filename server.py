@@ -6,7 +6,7 @@ GET  /api/audit/stream?domain=...    -- audit progress (SSE)
 GET  /api/audit/{domain}/pdf         -- download PDF report
 GET  /api/ct?domain=...              -- the Certificate Transparency card, asked again
 GET  /api/step-check?domain=...      -- is one change-set record live (keeps nothing)
-POST /api/usage                      -- usage notes from the two sister tools
+POST /api/usage                      -- usage and visit notes from the sister tools and this site's pages
 GET  /api/health                     -- health check (DNS resolution, running commit)
 GET  /                               -- serve frontend
 GET  /static/*                       -- serve static assets

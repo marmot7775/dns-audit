@@ -523,6 +523,9 @@ REQUIREMENT_ROWS_OUTSIDE_DNS = [
 ]
 
 
+_LOOKUP_DID_NOT_COMPLETE = "The lookup did not complete. Run the audit again."
+
+
 def build_sender_requirements(checks: List[Dict]) -> Optional[Dict]:
     """The provider requirements checklist, or None when this run did not
     read SPF, DKIM and DMARC."""
@@ -533,7 +536,7 @@ def build_sender_requirements(checks: List[Dict]) -> Optional[Dict]:
     def _graded(card, missing_word, absent_word=None):
         st = card.get("status")
         if st == "unavailable" and card.get("unavailable_kind") != "not_enumerable":
-            return "unknown", "The lookup did not complete. Run the audit again."
+            return "unknown", _LOOKUP_DID_NOT_COMPLETE
         if st == "fail":
             return "not_met", missing_word
         if card.get("configured") and st in ("pass", "warn"):
@@ -597,6 +600,13 @@ def build_sender_requirements(checks: List[Dict]) -> Optional[Dict]:
         summary = (f"Your DNS meets all {len(dns_rows)} requirements it can show. "
                    f"The other {len(rows) - len(dns_rows)} depend on how you send.")
         state = "pass"
+    elif met == 0:
+        # Nothing met and nothing missed: every lookup failed, so "meets 0 of
+        # 3 ... the rest could not be confirmed" contradicted itself.
+        failed = any(r["note"] == _LOOKUP_DID_NOT_COMPLETE for r in dns_rows)
+        summary = (f"None of the {len(dns_rows)} requirements could be confirmed"
+                   + (": the lookups did not complete." if failed else "."))
+        state = "neutral"
     else:
         summary = (f"Your DNS meets {met} of the {len(dns_rows)} requirements it can show; "
                    "the rest could not be confirmed.")

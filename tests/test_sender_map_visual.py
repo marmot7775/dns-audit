@@ -85,8 +85,8 @@ def test_the_map_draws_every_service_around_the_domain(browser, senders_data, th
         nodes = _map_state(page)
         assert [n["name"] for n in nodes] == ["Google Workspace", "Mailchimp", "Microsoft 365", "Valimail"]
         assert [n["state"] for n in nodes] == ["smap-ready", "smap-missing", "smap-account", "smap-reporting"]
-        assert nodes[0]["badges"] == ["SPF:ok", "DKIM:ok"]
-        assert nodes[1]["badges"] == ["DKIM:missing"]
+        assert nodes[0]["badges"] == ["SPF in place:ok", "DKIM in place:ok"]
+        assert nodes[1]["badges"] == ["DKIM missing:missing"]
         # An account only service has no checklist it is failing.
         assert nodes[2]["badges"] == []
         assert page.locator(".smap-lines line").count() == 4
@@ -205,6 +205,26 @@ def test_no_domain_findings_box_when_every_finding_has_a_service(browser, sender
     try:
         _render(page, senders_data)
         assert page.locator(".smap-domain-findings").count() == 0
+        assert not errors, errors
+    finally:
+        ctx.close()
+
+
+def test_badges_say_in_place_or_missing_without_colour(browser, senders_data):  # noqa: F811
+    """WCAG 1.4.1: the green and amber badges differed only in colour, and
+    the button's name read "SPF DKIM" whatever their state."""
+    ctx, page, errors = _page(browser, "light", 1280)
+    try:
+        _render(page, senders_data)
+        snap = page.locator(".smap-node").nth(1).aria_snapshot()
+        assert "DKIM missing" in snap, snap
+        assert "SPF in place" in page.locator(".smap-node").nth(0).aria_snapshot()
+        # A visible glyph per badge, different for each state.
+        glyphs = page.evaluate("""() => [...document.querySelectorAll('.smap-badge')].map(b =>
+            b.className.split('smap-badge-')[1] + ':' + (b.querySelector('svg path')?.getAttribute('d') || ''))""")
+        ok = {g.split(":", 1)[1] for g in glyphs if g.startswith("ok:")}
+        missing = {g.split(":", 1)[1] for g in glyphs if g.startswith("missing:")}
+        assert ok and missing and not (ok & missing), glyphs
         assert not errors, errors
     finally:
         ctx.close()

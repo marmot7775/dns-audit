@@ -74,7 +74,7 @@ def test_auditing_label_is_not_dimmed_while_the_audit_runs(browser, theme):
     ctx, page, errors = _page(browser, theme, 390)
     try:
         page.evaluate("showLoading()")
-        assert page.is_disabled("#audit-btn")
+        assert page.get_attribute("#audit-btn", "aria-disabled") == "true"
         assert "Auditing" in page.text_content("#audit-btn")
         assert page.evaluate(OPACITY_JS, "#audit-btn") == 1
         assert page.evaluate(CONTRAST_JS, ["#audit-btn", None]) >= 4.5
