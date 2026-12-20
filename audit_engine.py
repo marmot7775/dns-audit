@@ -547,14 +547,20 @@ def _is_external_destination(dest_domain: str, org_domain: str) -> bool:
     return dest_domain != org_domain and not dest_domain.endswith("." + org_domain)
 
 
-def _check_report_authorization(domain: str, raw_dmarc: Dict, tree_walk_result: Optional[Dict] = None) -> Optional[Dict]:
+def _check_report_authorization(domain: str, raw_dmarc: Dict, tree_walk_result: Optional[Dict] = None,
+                                policy_domain: Optional[str] = None) -> Optional[Dict]:
     """Check whether external DMARC report destinations are authorized.
 
     RFC 9990 S4 (Verifying External Destinations), previously RFC 7489 S7.1:
     when rua/ruf points to an external domain, that domain must publish a TXT
     record at {audited}._report._dmarc.{dest} containing 'v=DMARC1' to
     authorize report delivery. Without this, reports are silently dropped.
+
+    policy_domain is the domain the record was retrieved from, when that is
+    not the audited one: a subdomain inheriting its parent's record is
+    checked against the parent's name (RFC 9990 section 4, #454).
     """
+    domain = (policy_domain or domain).lower().rstrip(".")
     resolver = _get_resolver()
     destinations = []
     issues = []
@@ -1804,6 +1810,17 @@ def _raw_check_dmarc(domain: str) -> Dict[str, Any]:
                     "d (DKIM fail), s (SPF fail). Values are colon-separated.",
                     "Use fo=1 (recommended; reports on any authentication failure).",
                 )
+        # RFC 9989 section 4.8: dmarc-fo allows at most one of 0 and 1, and
+        # each letter once. 0 and 1 are alternatives (section 4.7).
+        _fo_known = [fv for fv in fo_values if fv in VALID_FO]
+        if ("0" in _fo_known and "1" in _fo_known) or len(_fo_known) != len(set(_fo_known)):
+            _add_syntax(
+                f"Invalid fo combination: fo={raw_fo}",
+                "fo=0 (report when every check fails) and fo=1 (report when any "
+                "check fails) are alternatives, and each value may appear once "
+                "(RFC 9989 section 4.8). Receivers ignore a malformed fo.",
+                "Use fo=1 (recommended; reports on any authentication failure).",
+            )
 
     # 6i. rf (report format)
     raw_rf = tags.get("rf", "")
@@ -2196,7 +2213,9 @@ def _validate_dmarc_strict(record: str, dmarc_records_count: int = 1) -> Dict:
         valid_fo_parts = {"0", "1", "d", "s"}
         fo_parts = re.split(r'[:]', fo_val)
         invalid_fo = [p for p in fo_parts if p not in valid_fo_parts]
-        if invalid_fo or not fo_val:
+        # 0 and 1 are alternatives, and no value repeats (RFC 9989 section 4.8).
+        clash_fo = ({"0", "1"} <= set(fo_parts)) or len(fo_parts) != len(set(fo_parts))
+        if invalid_fo or clash_fo or not fo_val:
             _add("tag_values", "FO_INVALID", "warn",
                  f"fo={fo_val} contains invalid values. Must be 0, 1, d, s or colon-separated combinations.")
         else:
@@ -2705,6 +2724,26 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
     # "no SPF record".
     near_miss = [r for r in all_txt
                  if re.match(r"(?i)v=spf1[^\s\d]", r.strip()) and not is_spf_record(r)]
+    # The version is right but whitespace around it is not: a leading space
+    # or a tab after v=spf1. RFC 7208 section 4.5 discards these too.
+    bad_space = [r for r in all_txt
+                 if re.match(r"(?i)\s*v=spf1(\s|$)", r) and not is_spf_record(r)]
+    if not spf_records and bad_space:
+        result["status"] = "error"
+        result["malformed_record"] = bad_space[0]
+        _add_issue(
+            "error",
+            "SPF record published but not recognized",
+            "The record has a space or tab before v=spf1, or a tab instead of "
+            "a space after it. RFC 7208 section 4.5 requires the record to "
+            "start with exactly v=spf1 followed by a space, so receivers "
+            "discard it and see no SPF record.",
+            "Republish the record starting with v=spf1, with one ordinary "
+            "space between terms and no leading space or tab.",
+            business_risk_key="SPF_NO_RECORD",
+        )
+        return result
+
     if not spf_records and near_miss:
         result["status"] = "error"
         result["malformed_record"] = near_miss[0]
@@ -2775,6 +2814,18 @@ def _raw_check_spf(domain: str) -> Dict[str, Any]:
         )
 
     # ── Step 3: Parse mechanisms and run syntax checks ──────────
+    # RFC 7208 section 12: only SP separates terms. A tab or other
+    # whitespace inside the record is a syntax error, so check_host()
+    # returns permerror.
+    if re.search(r"[^\S ]", record):
+        _add_syntax(
+            "SPF terms are separated by a tab or other whitespace, not a space",
+            "RFC 7208 allows only an ordinary space between SPF terms. A tab "
+            "or line break is a syntax error, so receivers return PermError "
+            "and SPF fails for all of this domain's mail.",
+            "Republish the record with one ordinary space between terms: "
+            + " ".join(record.split()),
+        )
     parts = record.split()
     all_mech = None
     include_count = 0
@@ -6086,10 +6137,17 @@ def _build_suggested_spf(current_spf: str, missing_includes: List[str],
          if t.lstrip(_SPF_QUALIFIERS).lower() == "all"),
         None,
     )
+    # The suggestion fixes the ending in the same record the card's fix
+    # text asks for: ?all says nothing about unlisted servers, and a record
+    # with no all gives them neutral (RFC 7208 section 4.7). Both become
+    # ~all, so the card, the plan text and the change set offer one record.
     if all_index is None:
-        rebuilt = terms + new_includes
+        rebuilt = terms + new_includes + ["~all"]
     else:
-        rebuilt = terms[:all_index] + new_includes + terms[all_index:]
+        ending = terms[all_index]
+        if ending.lower() == "?all":
+            ending = "~all"
+        rebuilt = terms[:all_index] + new_includes + [ending] + terms[all_index + 1:]
 
     suggested = " ".join(["v=spf1"] + rebuilt)
 
@@ -6399,11 +6457,25 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             # snapshot of raw_dmarc, so report_destinations and
             # report_auth_issues have to be attached first or the card
             # never sees them.
-            if raw_dmarc.get("record") and (raw_dmarc.get("rua") or raw_dmarc.get("ruf")):
+            # An inherited record's destinations are checked against the
+            # domain the policy came from (RFC 9990 section 4, #454).
+            _report_src = raw_dmarc
+            _policy_domain = None
+            if (not raw_dmarc.get("record") and raw_dmarc.get("inherited_record")
+                    and raw_dmarc.get("inherited_from")):
+                _inh_tags: Dict[str, str] = {}
+                for _part in str(raw_dmarc["inherited_record"]).split(";"):
+                    _k, _sep, _v = _part.partition("=")
+                    if _sep:
+                        _inh_tags.setdefault(_k.strip().lower(), _v.strip())
+                _report_src = {"rua": _inh_tags.get("rua"), "ruf": _inh_tags.get("ruf")}
+                _policy_domain = raw_dmarc["inherited_from"]
+            if ((raw_dmarc.get("record") or _policy_domain)
+                    and (_report_src.get("rua") or _report_src.get("ruf"))):
                 try:
                     report_auth = _run_with_timeout(
-                        _check_report_authorization, domain, raw_dmarc,
-                        tree_walk_result, timeout=10,
+                        _check_report_authorization, domain, _report_src,
+                        tree_walk_result, _policy_domain, timeout=10,
                     )
                     if report_auth:
                         raw_dmarc["report_destinations"] = report_auth["report_destinations"]
@@ -7260,6 +7332,8 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         # test on the top level missed vendors covered inside an include or
         # a redirect target and suggested adding them a second time.
         tree_names = _spf_tree_names(current_spf, raw_spf.get("spf_recursive"))
+        _spf_open = bool(raw_spf.get("open_terms")
+                         or (raw_spf.get("all_mechanism") or "").lower() in ("+all", "all"))
         missing_includes = []
         matched_vendors = []
         receiving_only_vendors: List[str] = []
@@ -7279,7 +7353,10 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             # a range it owns inside a flattened record, or a pass for one
             # of its addresses. allbirds.com publishes EasyDMARC's flattened
             # record and was told to check four services with EasyDMARC.
-            if _spf_signal_at(v, domain):
+            # An open record (+all, or a term that passes every address)
+            # passes every vendor, which says nothing about whether the
+            # record names it: the closing record would drop it (#449).
+            if _spf_signal_at(v, domain) and not _spf_open:
                 continue
             spf_inc = spf_include(v["name"])
             if spf_inc and not _vendor_in_spf_tree(v["name"], spf_inc, tree_names):
@@ -7384,6 +7461,9 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                         f"depending on the order of the record. Free up lookups before adding it. " + ARTICLE_SPF_LOOKUPS
                     )
                 elif not count_unknown:
+                    # The plan's closing record for +all keeps these (#449).
+                    check["detected_includes"] = list(missing_includes)
+                    check["detected_senders"] = list(matched_vendors)
                     # Build suggested record from the operator's own terms, so
                     # ip4, a, mx and exists survive alongside the new includes.
                     #
@@ -7423,6 +7503,7 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                         None,
                     )
                     if suggested:
+                        check["suggested_record"] = suggested
                         vendor_hint += (
                             f"<br><br><strong>Suggested SPF record:</strong><br>"
                             f"<code>{_e(suggested)}</code>"
