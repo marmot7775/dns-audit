@@ -110,12 +110,14 @@
     "audits run" is the lines without cached; a reader that counts volume,
     durations or repeat domains has to skip cached and refused lines to keep
     the meaning those counts had before.
-  - Requests turned away before anything runs write no line (2026-12-20,
-    the privacy page says the same): busy (503), rate limited (429), invalid
-    domain, selector or scope (400), and a request that joined an audit
-    whose leader was refused as busy. Logging them would let one client
-    write lines as fast as it sends requests; nginx's access log still has
-    their status codes.
+  - Busy (503) and rate limited (429) refusals write a line with status
+    "refused", error server_busy or rate_limited, checks 0, but at most one
+    per address and kind a minute (server._should_log_refusal; the address
+    is held in memory only, swept with the rate tables). The domain is
+    logged only if it validates, else "". Invalid domain, selector or scope
+    (400) and a request that joined an audit whose leader was refused as
+    busy write no line. The privacy page says the same; nginx's access log
+    still has every status code.
   - `ua` is coarse labels only, "<browser family> / <OS family>", never a raw
     user-agent string and never a version number. Browser families: Chrome,
     Firefox, Safari, Edge, other, bot/tool, unknown. OS families: Windows,

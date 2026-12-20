@@ -393,7 +393,9 @@ def _log_audit(request: Request, domain: str, scope: Optional[str],
     Logged: domain, timestamp, scope, duration, check count, outcome
             (status, plus an error code when the outcome is not "ok";
             "refused" with the preflight code when the domain was turned
-            away before the checks ran), browser and OS family, whether
+            away before the checks ran, or with server_busy or
+            rate_limited, at most one such line per address and kind a
+            minute), browser and OS family, whether
             the caller is a bot, source (web/sse/pdf), a daily-rotating
             visitor hash, the referring host if one was sent, the APRF
             card's state (none, published, ignored, unavailable) when that
@@ -657,6 +659,47 @@ _RATE_LIMIT_MAX_IPS = RATE_LIMIT_MAX_IPS
 
 _active_audits = 0
 _active_audits_lock = threading.Lock()
+
+# Busy (503) and rate limited (429) refusals write an audit line, status
+# "refused", but at most one per address and kind per rate window: a client
+# sending as fast as it can writes one line a minute, not one per request.
+# Keyed by address in memory only (never logged); _sweep_ip_tables drops a key
+# once its window has passed, and the table is capped like the rate table.
+_refusal_logged: dict = {}
+
+
+def _should_log_refusal(client_ip: str, kind: str, now: Optional[float] = None) -> bool:
+    if now is None:
+        now = time.time()
+    key = f"{client_ip}|{kind}"
+    with _rate_lock:
+        last = _refusal_logged.get(key)
+        if last is not None and now - last < RATE_LIMIT_WINDOW:
+            return False
+        if last is None and len(_refusal_logged) >= _RATE_LIMIT_MAX_IPS:
+            return False
+        _refusal_logged[key] = now
+        return True
+
+
+def _log_refusal(request: Request, client_ip: str, raw_domain: str,
+                 raw_scope: Optional[str], source: str, kind: str) -> None:
+    """One audit line for a busy or rate limited refusal, throttled.
+
+    The domain is logged only when it validates; anything else is logged as
+    an empty string, so a refusal never writes raw user input."""
+    if not _should_log_refusal(client_ip, kind):
+        return
+    try:
+        domain = _validate_domain(raw_domain)
+    except HTTPException:
+        domain = ""
+    try:
+        scope = _validate_scope(raw_scope)
+    except HTTPException:
+        scope = None
+    _log_audit(request, domain, scope, 0.0, 0, source=source,
+               status="refused", error=kind)
 _MAX_CONCURRENT_AUDITS = MAX_CONCURRENT_AUDITS
 
 # Shared by /api/audit and /api/audit/stream, so a slow domain gets the same
@@ -1065,6 +1108,7 @@ async def audit_domain(
     # Rate limiting
     client_ip = _get_client_ip(request)
     if not _check_rate_limit(client_ip):
+        _log_refusal(request, client_ip, domain, scope, "web", "rate_limited")
         return JSONResponse(
             status_code=429,
             content={"detail": "Rate limit exceeded. Please wait a minute before trying again."},
@@ -1155,6 +1199,7 @@ async def audit_domain(
                     "error_message": "Server is busy. Please try again in a moment.",
                     "_http_status": 503,
                 }
+                _log_refusal(request, client_ip, domain, scope, "web", "server_busy")
                 return JSONResponse(
                     status_code=503,
                     content={"detail": "Server is busy. Please try again in a moment."},
@@ -1251,11 +1296,15 @@ async def audit_stream(
     # attacker who pins the cap can drain rate-limit slots faster than honest
     # users. The actual reservation is still atomic below.
     if _active_audits >= _MAX_CONCURRENT_AUDITS:
+        _log_refusal(request, client_ip, domain, scope, "sse", "server_busy")
+
         async def _busy_error():
             yield f"data: {json.dumps({'error': 'Server is busy. Please try again in a moment.'})}\n\n"
         return StreamingResponse(_busy_error(), media_type="text/event-stream")
 
     if not _check_rate_limit(client_ip):
+        _log_refusal(request, client_ip, domain, scope, "sse", "rate_limited")
+
         async def _rate_error():
             yield f"data: {json.dumps({'error': 'Rate limit exceeded. Please wait a minute before trying again.'})}\n\n"
         return StreamingResponse(_rate_error(), media_type="text/event-stream")
@@ -1612,6 +1661,7 @@ async def audit_pdf(
     # Rate limiting (shared with /api/audit)
     client_ip = _get_client_ip(request)
     if not _check_rate_limit(client_ip):
+        _log_refusal(request, client_ip, domain, scope, "pdf", "rate_limited")
         return JSONResponse(
             status_code=429,
             content={"detail": "Rate limit exceeded. Please wait a minute before trying again."},
@@ -1641,6 +1691,7 @@ async def audit_pdf(
     global _active_audits
     with _active_audits_lock:
         if _active_audits >= _MAX_CONCURRENT_AUDITS:
+            _log_refusal(request, client_ip, domain, scope, "pdf", "server_busy")
             return JSONResponse(
                 status_code=503,
                 content={"detail": "Server is busy. Please try again in a moment."},
@@ -1892,6 +1943,8 @@ def _sweep_ip_tables(now: Optional[float] = None) -> None:
     with _rate_lock:
         for table in (_rate_limits, _step_limits):
             _sweep_table(table, now, RATE_LIMIT_WINDOW)
+        for key in [k for k, t in _refusal_logged.items() if now - t >= RATE_LIMIT_WINDOW]:
+            del _refusal_logged[key]
     with _usage_lock:
         _sweep_table(_usage_hits, now, _USAGE_WINDOW)
 
