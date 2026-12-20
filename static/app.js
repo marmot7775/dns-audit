@@ -754,7 +754,11 @@ function showLoading() {
     `;
     resultsSection.style.display = 'none';
     document.body.classList.remove('showing-results');
-    auditBtn.disabled = true;
+    // aria-disabled, not disabled: a browser blurs a disabled button, so a
+    // keyboard user who pressed Run Audit was dropped to the page body for
+    // the rest of the visit. The submit handler's auditInFlight guard is what
+    // stops a second audit.
+    auditBtn.setAttribute('aria-disabled', 'true');
     auditBtn.classList.add('is-loading');
 
     const bar = document.getElementById('loading-bar');
@@ -791,7 +795,7 @@ function updateLoadingProgress(step, progressPct, detail) {
 
 function hideLoading() {
     loadingSection.style.display = 'none';
-    auditBtn.disabled = false;
+    auditBtn.removeAttribute('aria-disabled');
     auditBtn.classList.remove('is-loading');
 }
 
@@ -1480,7 +1484,11 @@ function _smapBadges(node) {
         const st = it.state === 'present' ? 'ok' : it.state === 'missing' ? 'missing' : 'unknown';
         const label = SMAP_RECORDS[it.record] || it.record;
         const word = st === 'ok' ? 'in place' : st === 'missing' ? 'missing' : 'not checked';
-        return `<span class="smap-badge smap-badge-${st}" title="${escapeHtml(label)} ${word}">${escapeHtml(label)}</span>`;
+        // Not by colour alone (WCAG 1.4.1): a tick, a cross or a slash shows
+        // the state, and the hidden word puts it in the button's name, which
+        // a title attribute never reached.
+        const glyph = st === 'ok' ? ICON.pass : st === 'missing' ? ICON.fail : ICON.unavailable;
+        return `<span class="smap-badge smap-badge-${st}" title="${escapeHtml(label)} ${word}">${glyph}${escapeHtml(label)}<span class="sr-only"> ${word}</span></span>`;
     }).join('');
 }
 

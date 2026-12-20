@@ -1,7 +1,8 @@
 """
 DNS Security Auditor - Core DNS Tools
 ======================================
-Domain normalization and audit entry point.
+Domain normalization and shared DNS helpers. The audit entry point is
+audit_engine.run_full_audit.
 """
 
 import ipaddress

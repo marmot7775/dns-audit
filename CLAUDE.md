@@ -14,7 +14,7 @@
 - `static/style.css` -- all styles, responsive breakpoints in one file
 - `static/index.html` -- single-page app shell
 - `generic_selectors.py` -- generic DKIM fallback sweep; the vendor selectors are Sendermap's catalog
-- `dns_tools.py` -- domain normalization, audit entry point
+- `dns_tools.py` -- domain normalization and shared DNS helpers; the audit entry point is `audit_engine.run_full_audit`
 
 ## Rules
 - NEVER use em-dashes (—) or double-hyphens ( -- ) in user-facing text. Rewrite the sentence instead.
@@ -91,8 +91,9 @@
   sends it when the same domain and scope are run again. A CT retry that answers
   drops the domain's cached audits whose CT card was Not checked.
 - Rate limits are per IP: audits, PDF and /api/ct share 10 a minute; /api/step-check
-  has its own 30 a minute; usage notes are per hour. `_sweep_ip_tables` empties
-  all three tables once a minute (the privacy page states the timing).
+  has its own 30 a minute; usage notes are per hour. Once a minute `_sweep_ip_tables` deletes, from
+  all three tables, every request time that has left its window and every
+  address with none left (the privacy page states the timing).
 - Audit log: audit.log (JSON-lines, GDPR-safe). Fields: ts, domain, scope,
   duration_s, checks, ua, bot, source, status, vid, plus error when status is
   not "ok", ref when a Referer was sent, and aprf (none, published, ignored,
