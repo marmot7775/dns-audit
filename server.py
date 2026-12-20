@@ -50,8 +50,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 import dns.resolver
 import dns.exception
 
-from audit_engine import (AUDIT_THREAD_CEILING, DNSSEC_PROBE_NAMESERVERS, SCOPE_CHECKS,
-                          resolve_scope, retry_ct_card, run_full_audit)
+from audit_engine import AUDIT_THREAD_CEILING, SCOPE_CHECKS, resolve_scope, retry_ct_card, run_full_audit
+from audit_engine import DNSSEC_PROBE_NAMESERVERS
 from config import (
     LOG_DIR, LOG_LEVEL, CACHE_TTL, CACHE_MAX_SIZE,
     RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, RATE_LIMIT_MAX_IPS,
