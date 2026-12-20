@@ -3375,8 +3375,41 @@ def _probe_dnssec_bogus(domain: str) -> bool:
         return False
 
 
-def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
+def _enclosing_zone_apex(domain: str) -> Optional[str]:
+    """The zone apex at or above ``domain``, found with SOA lookups.
+
+    A zone apex owns an SOA record; a name inside a zone answers SOA with no
+    data. Walks up one label at a time and stops before the top-level
+    domain. None when no apex was found or a lookup did not complete, so the
+    caller keeps grading the name it was given.
+    """
+    resolver = _get_resolver()
+    labels = domain.rstrip(".").lower().split(".")
+    for i in range(len(labels) - 1):
+        candidate = ".".join(labels[i:])
+        try:
+            soa = resolver.resolve(candidate, "SOA")
+        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+            continue
+        except dns.exception.DNSException:
+            return None
+        # A CNAME is followed, so an alias whose target is an apex answers
+        # too. Only an SOA owned by this name makes it an apex.
+        owner = getattr(soa, "canonical_name", None)
+        if owner is None or str(owner).rstrip(".").lower() == candidate:
+            return candidate
+    return None
+
+
+def _raw_check_dnssec(domain: str, _zone_walk: bool = True) -> Dict[str, Any]:
     """Check DNSSEC configuration including algorithms and chain validation hints.
+
+    DNSKEY exists only at a zone apex (RFC 4035 section 2.1). When the name
+    answers DNSKEY with no data and is not itself an apex, the enclosing
+    zone is graded instead, and the result carries zone_graded (that zone)
+    and queried_name (the name asked about), so the card can say which zone
+    it graded. Telling shop.example.com to "enable DNSSEC" when example.com
+    is signed sent the operator after a step already done.
 
     Checks based on:
       - RFC 4035 (DNSSEC Protocol Modifications)
@@ -3534,6 +3567,12 @@ def _raw_check_dnssec(domain: str) -> Dict[str, Any]:
     try:
         _dnskey_ttl = _read_dnskeys(resolver.resolve(domain, "DNSKEY"))
     except dns.resolver.NoAnswer:
+        apex = _enclosing_zone_apex(domain) if _zone_walk else None
+        if apex and apex != domain.rstrip(".").lower():
+            graded = _raw_check_dnssec(apex, _zone_walk=False)
+            graded["zone_graded"] = apex
+            graded["queried_name"] = domain
+            return graded
         result["has_dnssec"] = False
         should_probe_bogus = True
     except dns.resolver.NXDOMAIN:
@@ -4013,10 +4052,16 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
         raw_records = []
         for rdata in answers:
             flags = rdata.flags
-            tag = rdata.tag.decode("utf-8") if isinstance(rdata.tag, bytes) else str(rdata.tag)
+            # RFC 8659 section 4.1: the value is a string of octets, so a
+            # byte that is not UTF-8 is possible (dnspython builds one from
+            # "\255" in zone text). A strict decode raised and left the card
+            # "Not checked"; the replacement character is graded below.
+            tag = (rdata.tag.decode("utf-8", errors="replace")
+                   if isinstance(rdata.tag, bytes) else str(rdata.tag))
             # RFC 8659 section 4.1: tag matching is case insensitive.
             tag_l = tag.lower()
-            value = rdata.value.decode("utf-8") if isinstance(rdata.value, bytes) else str(rdata.value)
+            value = (rdata.value.decode("utf-8", errors="replace")
+                     if isinstance(rdata.value, bytes) else str(rdata.value))
             raw_records.append({
                 "flags": flags,
                 "tag": tag,
@@ -4045,7 +4090,18 @@ def _raw_check_caa(domain: str) -> Dict[str, Any]:
                 # RFC 8659 section 4.4: iodef takes a URL, and the scheme
                 # picks the reporting method. A bare address or hostname
                 # names no method, so no report is sent.
-                if value.strip().lower().startswith(("mailto:", "http:", "https:")):
+                if "\ufffd" in value:
+                    # Bytes that are not text cannot form a URL a CA can use.
+                    result["invalid_iodef"].append(value)
+                    _add_issue(
+                        "warning",
+                        f"CAA iodef value is not a valid URL: {value}",
+                        "The iodef record's value holds bytes that are not text, so it is not "
+                        "a URL a Certificate Authority can send a violation report to (RFC 8659 "
+                        "section 4.4), and none arrives.",
+                        f'Replace the iodef record with one that carries a plain URL, for example 0 iodef "mailto:security@{domain}".',
+                    )
+                elif value.strip().lower().startswith(("mailto:", "http:", "https:")):
                     result["has_iodef"] = True
                     result["iodef_destinations"].append(value)
                 else:
@@ -4385,21 +4441,29 @@ def _raw_check_nameservers(domain: str) -> Dict[str, Any]:
     # private address is not a second network path.
     networks_v4 = set()
     networks_v6 = set()
+    # Each nameserver's own networks, both families, so the single-network
+    # warning can ask whether every nameserver shares one.
+    ns_networks: Dict[str, set] = {}
     for ns_info in ns_details:
+        _own = ns_networks.setdefault(ns_info["hostname"], set())
         for ip_str in ns_info["ipv4"]:
             if _ns_address_unroutable(ip_str):
                 continue
             try:
-                networks_v4.add(str(ipaddress.IPv4Network(f"{ip_str}/24", strict=False)))
+                _net = str(ipaddress.IPv4Network(f"{ip_str}/24", strict=False))
             except (ValueError, TypeError):
-                pass
+                continue
+            networks_v4.add(_net)
+            _own.add(_net)
         for ip_str in ns_info["ipv6"]:
             if _ns_address_unroutable(ip_str):
                 continue
             try:
-                networks_v6.add(str(ipaddress.IPv6Network(f"{ip_str}/48", strict=False)))
+                _net = str(ipaddress.IPv6Network(f"{ip_str}/48", strict=False))
             except (ValueError, TypeError):
-                pass
+                continue
+            networks_v6.add(_net)
+            _own.add(_net)
 
     result["nameservers"] = ns_details
     result["networks"] = list(networks_v4)
@@ -4541,18 +4605,17 @@ def _raw_check_nameservers(domain: str) -> Dict[str, Any]:
             f"or remove {'them' if _n != 1 else 'it'} from the NS records here and at the registrar.",
         )
 
-    # 3. Network diversity check
+    # 3. Network diversity check. One block is a warning only when every
+    # reachable nameserver has an address in it, counting IPv4 and IPv6
+    # together: an IPv4-only and an IPv6-only nameserver share no block,
+    # though each family on its own has one network.
     resolving_ns = [ns for ns in ns_details if ns["resolves"] and not ns.get("unreachable")]
-    if len(networks_v4) == 0 and len(networks_v6) == 1 and len(resolving_ns) >= 2:
-        _add_issue(
-            "warning",
-            "All nameservers on the same IPv6 /48 network",
-            "All nameservers have IPv6 addresses only, and all of them sit in the same /48 "
-            "network block. A network outage, routing issue, or datacenter failure could take "
-            "down all nameservers simultaneously.",
-            "Use nameservers on different networks, ideally from different providers.",
-        )
-    elif len(networks_v4) == 1 and len(resolving_ns) >= 2:
+    _shared = (set.intersection(*(ns_networks.get(ns["hostname"], set()) for ns in resolving_ns))
+               if resolving_ns else set())
+    _shared_v4 = any("." in n for n in _shared)
+    if len(resolving_ns) < 2 or not _shared:
+        pass
+    elif _shared_v4:
         _add_issue(
             "warning",
             "All nameservers on the same /24 network",
@@ -4561,8 +4624,15 @@ def _raw_check_nameservers(domain: str) -> Dict[str, Any]:
             "all nameservers simultaneously.",
             "Use nameservers on different networks, ideally from different providers.",
         )
-    elif len(networks_v4) >= 2:
-        pass  # Good diversity
+    elif not networks_v4:
+        _add_issue(
+            "warning",
+            "All nameservers on the same IPv6 /48 network",
+            "All nameservers have IPv6 addresses only, and all of them sit in the same /48 "
+            "network block. A network outage, routing issue, or datacenter failure could take "
+            "down all nameservers simultaneously.",
+            "Use nameservers on different networks, ideally from different providers.",
+        )
 
     # 4. Provider diversity
     if len(detected_providers) == 1 and result["ns_count"] >= 2:
@@ -4831,12 +4901,20 @@ def _raw_check_dane(domain: str, raw_results: Dict[str, Any]) -> Dict[str, Any]:
                 f"Sign the zone that holds {hr['mx_host']} with DNSSEC, or ask its operator to.",
             )
 
+    # A TLSA query that did not complete says nothing about that host, so it
+    # is neither covered nor missing: listed as not checked, and left out of
+    # the coverage ratio and the fix.
+    result["mx_hosts_unchecked"] = [
+        h["mx_host"] for h in result["tlsa_records"] if not h["found"] and h["error"]]
+    _answered = result["mx_hosts_checked"] - len(result["mx_hosts_unchecked"])
+
     # Mixed coverage warning
-    if result["has_tlsa"] and result["mx_hosts_with_tlsa"] < result["mx_hosts_checked"]:
-        missing = [h["mx_host"] for h in result["tlsa_records"] if not h["found"]]
+    missing = [h["mx_host"] for h in result["tlsa_records"]
+               if not h["found"] and not h["error"]]
+    if result["has_tlsa"] and missing:
         _add_issue(
             "warning",
-            f"DANE not configured on all MX hosts ({result['mx_hosts_with_tlsa']}/{result['mx_hosts_checked']})",
+            f"DANE not configured on all MX hosts ({result['mx_hosts_with_tlsa']}/{_answered})",
             f"Some MX hosts have TLSA records but others do not: {', '.join(missing)}. "
             "Sending MTAs may fall back to opportunistic TLS for those hosts.",
             f"Add TLSA records for: {', '.join(missing)}",

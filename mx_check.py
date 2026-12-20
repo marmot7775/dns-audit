@@ -96,12 +96,15 @@ def _is_ip_address(value: str) -> bool:
 
 
 # Addresses no sender on the internet can deliver to: loopback, RFC 1918,
-# shared address space, link-local, unspecified, and IPv6 unique local. An MX
-# host that has only these is as broken as one with no address at all.
+# shared address space, link-local, unspecified, multicast (224.0.0.0/4,
+# ff00::/8), the reserved block 240.0.0.0/4 with the limited broadcast
+# address in it, and IPv6 unique local. An MX host that has only these is as
+# broken as one with no address at all.
 _UNREACHABLE_NETWORKS = [ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
     "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
-    "::/128", "::1/128", "fc00::/7", "fe80::/10",
+    "224.0.0.0/4", "240.0.0.0/4",
+    "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
 )]
 
 
@@ -382,8 +385,8 @@ def check_mx(domain: str, executor=None) -> Dict[str, Any]:
             if _all:
                 result["issues"].append(_make_issue(
                     "error", f"MX host '{hostname}' has no public address",
-                    f"'{hostname}' resolves only to {_list}, a private, loopback or "
-                    "otherwise local address. Senders on the internet cannot reach it, so "
+                    f"'{hostname}' resolves only to {_list}, a private, loopback, "
+                    "multicast or otherwise unusable address. Senders on the internet cannot reach it, so "
                     "mail for this MX is not delivered.",
                     "Mail delivery will fail for this MX.",
                     f"Point '{hostname}' at the public address of the mail server, or "
@@ -391,8 +394,8 @@ def check_mx(domain: str, executor=None) -> Dict[str, Any]:
             else:
                 result["issues"].append(_make_issue(
                     "warning", f"MX host '{hostname}' lists a private address",
-                    f"'{hostname}' also resolves to {_list}, a private, loopback or "
-                    "otherwise local address that senders on the internet cannot reach. "
+                    f"'{hostname}' also resolves to {_list}, a private, loopback, "
+                    "multicast or otherwise unusable address that senders on the internet cannot reach. "
                     "A sender that tries it first waits for it to fail.",
                     "Slower or failed delivery attempts.",
                     f"Remove {_list} from the address records of '{hostname}'."))

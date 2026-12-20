@@ -134,6 +134,8 @@ _RDATA_BY_TYPE = {
     "NS": _TargetRdata,
     "CNAME": _TargetRdata,
     "PTR": _TargetRdata,
+    # Only the answer's existence is read (is this name a zone apex?).
+    "SOA": _TargetRdata,
     "CAA": _CaaRdata,
     "TLSA": _TlsaRdata,
     "DNSKEY": _DnskeyRdata,

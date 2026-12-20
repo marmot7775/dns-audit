@@ -9511,7 +9511,18 @@ def transform_bimi(raw: Dict, domain: str, has_mx: bool = True, non_mail: bool =
 # ============================================================
 
 def transform_dnssec(raw: Dict, domain: str = "") -> Dict:
-    card = _transform_dnssec_card(raw, domain)
+    zone = raw.get("zone_graded")
+    # The audited name is not a zone apex, so the enclosing zone was graded
+    # and every fix below applies to that zone.
+    card = _transform_dnssec_card(raw, zone or domain)
+    if zone:
+        _note = (f"{_e(domain or raw.get('queried_name') or '')} is not a zone apex, so it "
+                 f"has no DNSKEY of its own: its DNSSEC is that of the zone "
+                 f"<strong>{_e(zone)}</strong>, which is what this card grades.")
+        card["explanation"] = _note + " " + (card.get("explanation") or "")
+        card["details"] = [{"type": "info", "text": (
+            f"Graded the zone {_e(zone)}: {_e(domain or raw.get('queried_name') or '')} "
+            "is not a zone apex")}] + list(card.get("details") or [])
     # Doc 86: a card that is not a pass points at the article. No link on a
     # clean card.
     if card.get("status") != "pass" and card.get("explanation"):
@@ -9890,6 +9901,10 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
     mx_with_tlsa = raw.get("mx_hosts_with_tlsa", 0)
     tlsa_records = raw.get("tlsa_records", [])
     issues = raw.get("issues", [])
+    # MX hosts whose TLSA query did not complete: not covered, not missing,
+    # and not in the coverage ratio.
+    unchecked_hosts = raw.get("mx_hosts_unchecked") or [
+        hr["mx_host"] for hr in tlsa_records if not hr.get("found") and hr.get("error")]
 
     # The MX lookup never completed, so "no MX hosts" was never established.
     # This branch used to answer pass / "N/A" / "No MX hosts to check": a green
@@ -9952,10 +9967,17 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
                     {"type": "error", "text": f"{hr['mx_host']}: TLSA present but not DNSSEC validated, so senders that implement RFC 7672 ignore it"}
                 )
             elif hr.get("error"):
-                details.append({"type": "warning", "text": f"{hr['mx_host']}: {hr['error']}"})
+                details.append({"type": "info", "text": (
+                    f"{hr['mx_host']}: the TLSA lookup did not complete, so this host was "
+                    "not checked")})
 
-        if mx_with_tlsa == mx_checked:
+        _answered = mx_checked - len(unchecked_hosts)
+        if mx_with_tlsa == _answered and not unchecked_hosts:
             details.append({"type": "good", "text": f"All {mx_checked} MX host{'s' if mx_checked != 1 else ''} have TLSA records"})
+        elif not missing and mx_with_tlsa == _answered:
+            details.append({"type": "good", "text": (
+                f"All {_answered} MX host{'s' if _answered != 1 else ''} checked "
+                f"{'have' if _answered != 1 else 'has'} TLSA records")})
         elif missing:
             details.append({"type": "warning", "text": f"Missing DANE on: {', '.join(missing)}"})
 
@@ -9992,14 +10014,16 @@ def _transform_dane_card(raw: Dict, domain: str) -> Dict:
                        "TLSA records published, but senders may ignore them")
         elif unvalidated or unusable:
             status = "warn"
-            verdict = f"DANE-protected on {_n}/{mx_checked} MX hosts" + (
+            verdict = f"DANE-protected on {_n}/{_answered} MX hosts" + (
                 f", TLSA not validated on {len(unvalidated)}" if unvalidated else "") + (
                 f", TLSA not usable on {len(unusable)}" if unusable else "")
         else:
             status = "pass"
-            if any(i.get("severity") == "warning" for i in issues) or mx_with_tlsa < mx_checked:
+            if any(i.get("severity") == "warning" for i in issues) or mx_with_tlsa < _answered:
                 status = "warn"
-            verdict = f"DANE-protected ({_n}/{mx_checked} MX hosts)"
+            verdict = f"DANE-protected ({_n}/{_answered} MX hosts)"
+        if unchecked_hosts:
+            verdict += f", {len(unchecked_hosts)} not checked"
         # A record that can never match is a broken record.
         _errors = [i for i in issues if i.get("severity") == "error"]
         if _errors:
@@ -10438,6 +10462,15 @@ def transform_nameservers(raw: Dict, domain: str = "") -> Dict:
         details.append({"type": "good", "text": f"Network diversity: {len(networks)} distinct /24 networks"})
     elif not networks and len(raw.get("networks_v6") or []) >= 2:
         details.append({"type": "good", "text": f"Network diversity: {len(raw['networks_v6'])} distinct IPv6 /48 networks"})
+    elif (networks and raw.get("networks_v6") and len(raw.get("nameservers") or []) >= 2
+          and not any("same /24" in (i.get("issue") or "") or "same IPv6" in (i.get("issue") or "")
+                      for i in raw.get("issues", []))):
+        # One IPv4 network and IPv6 on others, with no block every
+        # nameserver shares: the engine did not warn, so neither does this.
+        _v6n = len(raw["networks_v6"])
+        details.append({"type": "good", "text": (
+            f"Network diversity: 1 /24 network and {_v6n} IPv6 /48 "
+            f"network{'s' if _v6n != 1 else ''}, none shared by every nameserver")})
 
     # Providers
     if providers:
