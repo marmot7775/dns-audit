@@ -200,10 +200,15 @@ def test_effective_levels():
 
 # --- the step check ------------------------------------------------------------
 
-@pytest.mark.parametrize("found", ["v=dmarc1; p=reject", "V=DMARC1; p=reject",
+@pytest.mark.parametrize("found", ["v=dmarc1; p=reject", "V=dmarc1; p=reject",
                                    "v=DMARC1; p=reject; p=none"])
 def test_the_step_check_does_not_confirm_a_record_the_audit_fails(found):
     assert not step_check.values_match("v=DMARC1; p=reject", found)
+
+
+def test_the_step_check_reads_the_tag_name_v_case_insensitively():
+    # RFC 9989 section 4.8: only the value DMARC1 is case sensitive (#460).
+    assert step_check.values_match("v=DMARC1; p=reject", "V=DMARC1; p=reject")
 
 
 def test_the_step_check_still_reads_policy_words_loosely():

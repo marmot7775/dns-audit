@@ -31,8 +31,17 @@ _IP4_RE = re.compile(rf"^{_QNUM}(?:\.{_QNUM}){{3}}$")
 _NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]*$")
 
 
-def macro_string_error(text: str) -> Optional[str]:
-    """What is wrong with a macro-string (RFC 7208 section 7.1), or None."""
+# RFC 7208 section 7.1: "c", "r" and "t" are allowed only in exp text, the
+# TXT record exp= points at. Every term in the record is outside it.
+_EXP_ONLY_LETTERS = "crt"
+
+
+def macro_string_error(text: str, exp_text: bool = False) -> Optional[str]:
+    """What is wrong with a macro-string (RFC 7208 section 7.1), or None.
+
+    exp_text is True only for the explanation string exp= points at, the one
+    place the c, r and t macros may appear.
+    """
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
@@ -55,6 +64,9 @@ def macro_string_error(text: str) -> Optional[str]:
         if not body or body[0].lower() not in _MACRO_LETTERS:
             return (f"%{{{body}}} is not a macro: the letter must be one of "
                     "s, l, o, d, i, p, h, c, r, t or v")
+        if not exp_text and body[0].lower() in _EXP_ONLY_LETTERS:
+            return (f"%{{{body}}} uses the {body[0].lower()} macro, which RFC 7208 "
+                    "section 7.1 allows only in the explanation text exp= points at")
         rest = body[1:]
         m = re.match(r"^[0-9]*[rR]?", rest)
         tail = rest[m.end():] if m else rest
@@ -67,6 +79,14 @@ def macro_string_error(text: str) -> Optional[str]:
 def _domain_spec_error(value: str) -> Optional[str]:
     if not value:
         return "it has no domain"
+    # domain-end needs a toplabel (RFC 7208 section 7.1), so "." or ".." is
+    # no domain, and neither is a name with an empty label. One trailing dot
+    # is allowed.
+    name = value[:-1] if value.endswith(".") else value
+    if not name.strip("."):
+        return f"{value} is not a domain name"
+    if name.startswith(".") or ".." in name:
+        return f"{value} has an empty label, so it is not a domain name"
     return macro_string_error(value)
 
 

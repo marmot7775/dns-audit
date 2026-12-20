@@ -101,9 +101,10 @@ def test_parent_lowercase_v_dmarc1_is_skipped():
     assert result["org_domain"] is None
 
 
-def test_parent_uppercase_V_dmarc1_is_skipped():
-    """V=DMARC1 (uppercase tag name) does not match the literal v=DMARC1
-    prefix the spec mandates: walk MUST ignore it."""
+def test_parent_uppercase_V_dmarc1_is_used():
+    """V=DMARC1 is a DMARC record. RFC 9989 section 4.8 writes the tag name
+    as the ABNF literal "v", which RFC 5234 section 2.3 makes case
+    insensitive; only the value DMARC1 carries %s (#460)."""
     domain = "alpha.example.com"
     records = {
         "_dmarc.alpha.example.com": None,
@@ -115,7 +116,5 @@ def test_parent_uppercase_V_dmarc1_is_skipped():
          patch.object(tw, "_domain_exists", return_value=True):
         result = tw.dmarc_tree_walk(domain)
 
-    assert result["policy_source"] is None
-    assert result["effective_policy"] is None
-    assert result["effective_record"] is None
-    assert result["org_domain"] is None
+    assert result["policy_source"] == "example.com"
+    assert result["effective_policy"] == "reject"
