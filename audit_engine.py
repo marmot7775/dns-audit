@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from datetime import datetime, timezone
 from html import escape as _e
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, TypedDict
 
 log = logging.getLogger(__name__)
 
@@ -41,7 +41,12 @@ SENDER_MAP_BUDGET = 8
 # one grew without limit: a crawler walking a domain list, or organic
 # traffic over time, holds every distinct domain it has ever seen until
 # the process restarts.
-_ct_cache: Dict[Any, Any] = {}
+class _CTCacheEntry(TypedDict):
+    data: Dict[str, Any]
+    timestamp: float
+
+
+_ct_cache: Dict[str, _CTCacheEntry] = {}
 _ct_cache_lock = _ct_threading.Lock()
 CT_CACHE_TTL = 86400  # 24 hours
 CT_CACHE_MAX_SIZE = 2000
@@ -49,14 +54,22 @@ CT_CACHE_MAX_SIZE = 2000
 # domain crt.sh cannot answer for does not make every audit in the next few
 # minutes wait out the same timeout again. It lives apart from _ct_cache so
 # it never overwrites a real past result, which _get_stale_ct still serves.
-_ct_timeout_cache: Dict[Any, Any] = {}
+_ct_timeout_cache: Dict[str, _CTCacheEntry] = {}
 CT_TIMEOUT_CACHE_TTL = 900  # 15 minutes
 # Cert Spotter fallback: pages read, and the time all of them share.
 CT_SPOTTER_MAX_PAGES = 3
 CT_SPOTTER_BUDGET_S = 8.0
 
 
-def _get_cached_ct(domain):
+def _evict_oldest_cache_entries(cache: Dict[str, _CTCacheEntry]) -> None:
+    if len(cache) <= CT_CACHE_MAX_SIZE:
+        return
+    oldest_keys = sorted(cache, key=lambda key: cache[key]["timestamp"])[:100]
+    for key in oldest_keys:
+        cache.pop(key, None)
+
+
+def _get_cached_ct(domain: str) -> Optional[Dict[str, Any]]:
     with _ct_cache_lock:
         entry = _ct_cache.get(domain)
         if entry and (time.time() - entry['timestamp']) < CT_CACHE_TTL:
@@ -64,7 +77,7 @@ def _get_cached_ct(domain):
     return None
 
 
-def _get_stale_ct(domain):
+def _get_stale_ct(domain: str) -> Optional[Dict[str, Any]]:
     """Return stale cache entry if available (for fallback on timeout)."""
     with _ct_cache_lock:
         entry = _ct_cache.get(domain)
@@ -73,20 +86,17 @@ def _get_stale_ct(domain):
     return None
 
 
-def _set_cached_ct(domain, data):
+def _set_cached_ct(domain: str, data: Dict[str, Any]) -> None:
     with _ct_cache_lock:
         _ct_cache[domain] = {'data': data, 'timestamp': time.time()}
         # Evict the oldest entries once over the cap. Staleness is not
         # eviction here (see the module comment): an entry surviving under
         # the cap stays available to _get_stale_ct however old it is, the
         # same as before this cap existed.
-        if len(_ct_cache) > CT_CACHE_MAX_SIZE:
-            oldest_keys = sorted(_ct_cache, key=lambda k: _ct_cache[k]['timestamp'])[:100]
-            for key in oldest_keys:
-                _ct_cache.pop(key, None)
+        _evict_oldest_cache_entries(_ct_cache)
 
 
-def _get_cached_ct_timeout(domain):
+def _get_cached_ct_timeout(domain: str) -> Optional[Dict[str, Any]]:
     with _ct_cache_lock:
         entry = _ct_timeout_cache.get(domain)
         if entry and (time.time() - entry['timestamp']) < CT_TIMEOUT_CACHE_TTL:
@@ -94,7 +104,7 @@ def _get_cached_ct_timeout(domain):
     return None
 
 
-def _set_cached_ct_timeout(domain, data):
+def _set_cached_ct_timeout(domain: str, data: Dict[str, Any]) -> None:
     with _ct_cache_lock:
         _ct_timeout_cache[domain] = {
             'data': {**data, 'unavailable_reason': 'timeout_cached'},
@@ -105,10 +115,7 @@ def _set_cached_ct_timeout(domain, data):
             for key in [k for k, v in _ct_timeout_cache.items()
                         if now - v['timestamp'] >= CT_TIMEOUT_CACHE_TTL]:
                 _ct_timeout_cache.pop(key, None)
-            if len(_ct_timeout_cache) > CT_CACHE_MAX_SIZE:
-                oldest_keys = sorted(_ct_timeout_cache, key=lambda k: _ct_timeout_cache[k]['timestamp'])[:100]
-                for key in oldest_keys:
-                    _ct_timeout_cache.pop(key, None)
+            _evict_oldest_cache_entries(_ct_timeout_cache)
 
 
 import dns.resolver
