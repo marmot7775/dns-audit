@@ -14,15 +14,27 @@ Public API:
     ua_summary(ua)      -- "<browser family> / <OS family>", the logged value
 """
 
+import re
+
 # A real browser announces a rendering engine. Anything that does not is a
 # tool, and anything that names itself a tool is one even if it also claims
 # an engine, which crawlers routinely do.
 _ENGINE_MARKERS = ("gecko", "webkit", "chrome", "safari", "firefox", "edg")
 
 _TOOL_MARKERS = (
-    "bot", "spider", "crawl", "curl", "wget", "python",
+    "spider", "crawl", "curl", "wget", "python",
     "headless", "monitor", "scanner", "http-client",
+    # Google's and monitoring tools that announce a real engine and carry
+    # no bot token: PageSpeed Insights (Chrome-Lighthouse), Search Console's
+    # URL inspection (Google-InspectionTool) and Pingdom.
+    "lighthouse", "pagespeed", "inspectiontool", "pingdom",
 )
+
+# "bot" as a token, not a substring: a device name can contain it (CUBOT is
+# a phone brand, "Android 13; CUBOT KingKong 9"). A crawler writes it as the
+# end of its product name before a version or separator (Googlebot/2.1,
+# DuckDuckBot-Https, bingbot;) or as a word of its own (a /bot.html link).
+_BOT_TOKEN = re.compile(r"\bbot\b|[a-z0-9]bot(?:[-/;)]|$)")
 
 # Checked in order. iOS before macOS because an iPhone says "like Mac OS X";
 # Android before Linux because an Android device says "Linux"; Chrome OS and
@@ -54,7 +66,7 @@ def is_bot(ua: str) -> bool:
         return True
     if not any(marker in s for marker in _ENGINE_MARKERS):
         return True
-    if any(marker in s for marker in _TOOL_MARKERS):
+    if any(marker in s for marker in _TOOL_MARKERS) or _BOT_TOKEN.search(s):
         return True
     return False
 

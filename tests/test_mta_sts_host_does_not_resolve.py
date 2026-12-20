@@ -96,8 +96,10 @@ def test_private_address_keeps_its_own_finding():
 def test_a_lookup_that_did_not_complete_is_not_called_missing():
     raw = _run_check(_gai(socket.EAI_AGAIN))
     titles = [i["issue"] for i in raw["issues"]]
-    assert titles == [f"Could not resolve mta-sts.{DOMAIN}"]
-    assert raw["status"] == "warning"
+    # Not checked, not "Could be stronger"
+    # (tests/test_mta_sts_policy_fetch_incomplete.py).
+    assert titles == ["MTA-STS policy not checked"]
+    assert raw["status"] == "unavailable"
     assert not any("does not resolve" in t for t in titles)
 
 

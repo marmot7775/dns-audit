@@ -66,8 +66,9 @@ def test_revoked_ed25519_key_does_not_pass_the_card():
 
 
 # A real Ed25519 public key, generated with cryptography and pinned here.
-# RFC 8463 section 3 publishes the 32 raw bytes; some generators publish the
-# 44-byte SubjectPublicKeyInfo wrapper instead, so both shapes are tested.
+# RFC 8463 section 4.2 publishes the 32 raw bytes; some generators publish the
+# 44-byte SubjectPublicKeyInfo wrapper instead, which verifiers that follow the
+# RFC reject (tests/test_dkim_ed25519_raw_form.py), so both shapes are tested.
 ED25519_RAW_B64 = "dyMJ7DdtTSPtJ+HfL1+E1ksPw+24+sn1Fu4RA8SiE94="
 ED25519_SPKI_B64 = "MCowBQYDK2VwAyEAdyMJ7DdtTSPtJ+HfL1+E1ksPw+24+sn1Fu4RA8SiE94="
 
@@ -78,10 +79,11 @@ def test_valid_ed25519_key_still_passes():
     assert card["status"] == "pass"
 
 
-def test_valid_ed25519_spki_key_still_passes():
-    """The SPKI-wrapped form of the same key is equally valid."""
+def test_ed25519_spki_key_fails_with_the_raw_key_to_publish():
+    """The SPKI-wrapped form of the same key is rejected by RFC 8463 verifiers."""
     card = _card_for_record(f"v=DKIM1; k=ed25519; p={ED25519_SPKI_B64}")
-    assert card["status"] == "pass"
+    assert card["status"] == "fail"
+    assert ED25519_RAW_B64 in (card["fix"] or "")
 
 
 def test_malformed_ed25519_key_does_not_report_a_bit_length():

@@ -104,3 +104,11 @@ def test_hourly_limit_drops_notes_without_touching_audits(logged, monkeypatch):
     codes = [_post(client, APRF).status_code for _ in range(5)]
     assert codes == [204, 204, 204, 429, 429] and len(logged) == 3
     assert list(server_module._rate_limits.get("testclient", [])) == before
+
+
+def test_the_reader_skip_codes_too_deep_and_unsupported_format_are_counted(logged):
+    """aprf-reader #109 sends two more skip codes; they are counted, not dropped."""
+    note = {**APRF, "skips": {"too_deep": 2, "unsupported_format": 3, "made_up": 4}}
+    assert _post(TestClient(server_module.app), note).status_code == 204
+    (e,) = logged
+    assert e["skips"] == {"too_deep": 2, "unsupported_format": 3}
