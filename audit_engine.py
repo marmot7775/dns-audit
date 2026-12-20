@@ -16,6 +16,7 @@ import secrets
 import threading as _ct_threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html import escape as _e
 from typing import Any, Dict, List, Optional, Set, Tuple, TypedDict
@@ -234,6 +235,8 @@ from result_transformer import (
     build_consistency_findings,
     _build_provider_intelligence,
     _lookup_unavailable_card,
+    _split_dkim_selectors,
+    _usable_dkim_selectors,
     ARTICLE_SPF_LOOKUPS,
     RFC9989_RETIRED_TAGS,
 )
@@ -6462,6 +6465,971 @@ def _dns_host(domain: str, raw_results: Dict) -> Optional[Dict]:
         return None
 
 
+# ============================================================
+# Orchestration helpers: the steps of run_full_audit
+# ============================================================
+# Each one is a single step of the audit, named for what it does. They read
+# the raw results and edit the finished cards in place; none of them starts
+# a check of its own except where its docstring says so.
+
+Card = Dict[str, Any]
+
+_STATUS_RANK = {"pass": 0, "warn": 1, "fail": 2}
+
+_DEFAULT_PILLS: Dict[Any, str] = {
+    "pass": PILL_PASS, "warn": PILL_WARN, "fail": PILL_FAIL,
+    "absent": PILL_ABSENT, "unavailable": "Not checked",
+}
+
+_ENFORCING_POLICIES = ("quarantine", "reject")
+
+
+def _find_card(checks: List[Card], name: str) -> Optional[Card]:
+    """The first card with this name, or None when the check made no card."""
+    return next((card for card in checks if card.get("name") == name), None)
+
+
+def _deadline_passed(deadline: Optional[float]) -> bool:
+    """True once a time.monotonic() deadline is behind us. None never passes."""
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def _prepend_fix(card: Card, html: str) -> None:
+    """Put a note above the card's own fix text, or make it the fix."""
+    card["fix"] = html + ("<br><br>" + card["fix"] if card.get("fix") else "")
+
+
+# --- DMARC report authorization ---
+
+def _report_source(raw_dmarc: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Where the report addresses are read from, and the domain that owns them.
+
+    A domain with its own record is its own source and the owner is None. An
+    inherited record's destinations are checked against the domain the
+    policy came from (RFC 9990 section 4, #454).
+    """
+    if (raw_dmarc.get("record") or not raw_dmarc.get("inherited_record")
+            or not raw_dmarc.get("inherited_from")):
+        return raw_dmarc, None
+    tags: Dict[str, str] = {}
+    for part in str(raw_dmarc["inherited_record"]).split(";"):
+        key, sep, value = part.partition("=")
+        if sep:
+            tags.setdefault(key.strip().lower(), value.strip())
+    return {"rua": tags.get("rua"), "ruf": tags.get("ruf")}, raw_dmarc["inherited_from"]
+
+
+def _attach_report_authorization(raw_dmarc: Dict[str, Any], domain: str,
+                                 tree_walk_result: Optional[Dict]) -> Optional[Dict[str, Any]]:
+    """Check the rua and ruf destinations (RFC 7489 section 7.1) and attach
+    what was found to raw_dmarc. Returns the report chain for the response.
+
+    Has to run before transform_dmarc: the card is built from a snapshot of
+    raw_dmarc, so report_destinations and the issues must be there first.
+    """
+    source, policy_domain = _report_source(raw_dmarc)
+    if not (raw_dmarc.get("record") or policy_domain):
+        return None
+    if not (source.get("rua") or source.get("ruf")):
+        return None
+    report_auth = None
+    try:
+        report_auth = _run_with_timeout(
+            _check_report_authorization, domain, source,
+            tree_walk_result, policy_domain, timeout=10,
+        )
+        if report_auth:
+            raw_dmarc["report_destinations"] = report_auth["report_destinations"]
+            raw_dmarc["ruf_provider_note"] = report_auth.get("ruf_provider_note", False)
+            # Popped: the issues join the DMARC card's own, and the
+            # report_chain section in the response does not repeat them.
+            raw_dmarc["issues"].extend(report_auth.pop("report_auth_issues", []))
+    except Exception:
+        # The section used to vanish here with no note, so a domain whose
+        # reports really are going to an unauthorized destination looked
+        # identical to one that was never checked. Mark it indeterminate.
+        log.debug("Report auth enrichment failed", exc_info=True)
+        raw_dmarc["report_auth_indeterminate"] = True
+    return report_auth
+
+
+# --- SPF views ---
+
+def _spf_views(raw_spf: Optional[Dict[str, Any]]) -> Tuple[Any, Any]:
+    """The SPF execution trace and include tree, built from the walk already
+    made. Zero DNS queries. Either is None when it cannot be built.
+    """
+    if not raw_spf or not raw_spf.get("spf_recursive"):
+        return None, None
+    execution = tree = None
+    try:
+        from spf_execution_engine import build_spf_execution_trace
+        execution = build_spf_execution_trace(raw_spf["spf_recursive"], raw_spf.get("record"))
+    except Exception:
+        log.debug("SPF execution trace failed", exc_info=True)
+    try:
+        from spf_execution_engine import build_spf_tree_viz
+        tree = build_spf_tree_viz(raw_spf["spf_recursive"])
+    except Exception:
+        log.debug("SPF tree viz failed", exc_info=True)
+    return execution, tree
+
+
+# --- BIMI ---
+
+def _bimi_dmarc_context(domain: str, raw_dmarc: Dict[str, Any],
+                        tree_walk_result: Optional[Dict]) -> Dict[str, Any]:
+    """check_bimi's keyword arguments, read from this audit's DMARC result so
+    the BIMI check does not look the policy up a second time.
+    """
+    policy = (raw_dmarc.get("policy") or raw_dmarc.get("inherited_policy") or "").lower() or None
+    org_domain = _report_org_domain(domain, tree_walk_result)
+    try:
+        blockers = _bimi_dmarc_blockers(domain, raw_dmarc, tree_walk_result, org_domain)
+    except Exception:
+        log.warning("BIMI DMARC prerequisite read failed", exc_info=True)
+        blockers = []
+    return {
+        "dmarc_enforcing_override": policy in _ENFORCING_POLICIES,
+        "dmarc_found_override": bool(raw_dmarc.get("record")) or bool(raw_dmarc.get("inherited_policy")),
+        "dmarc_pct_override": raw_dmarc.get("pct"),
+        "dmarc_policy_override": policy,
+        "org_domain": org_domain,
+        "dmarc_blockers_override": blockers,
+    }
+
+
+# --- MX ---
+
+def _note_null_mx_on_sending_domain(checks: List[Card], raw_results: Dict[str, Any]) -> None:
+    """A null MX beside an SPF record that authorizes a sender: the domain
+    sends mail from an address that cannot take a reply or a bounce.
+
+    RFC 7505 section 4.2 says such a domain SHOULD NOT publish a null MX and
+    "risks having its mail rejected". A note on the card, not a grade: the
+    null MX itself is published correctly.
+    """
+    if not (_publishes_null_mx(raw_results.get("mx")) and _has_sending_spf(raw_results.get("spf"))):
+        return
+    for check in checks:
+        if check.get("name") == "MX Records" and check.get("status") == "pass":
+            check["details"].append({"type": "info", "text": (
+                "This domain's SPF record authorizes a sender, so it appears to "
+                "send mail, and its null MX says replies and bounces to that mail "
+                "cannot be delivered. Some receivers refuse mail whose sender "
+                "address cannot receive: RFC 7505 section 4.2 says a domain used "
+                "in sender addresses should not publish a null MX.")})
+
+
+# --- DNSSEC ---
+
+def _dnssec_not_established(domain: str, **why: Any) -> Dict[str, Any]:
+    """The DNSSEC result recorded when the check did not finish.
+
+    Recorded rather than left absent, so DANE does not take its guard branch
+    and run the whole check a second time after the budget has already
+    blown. lookup_failed is what stops DANE reading these False values as
+    facts: nothing was learned, so "has_dnssec: False" here means "not
+    established", not "not published".
+    """
+    return {
+        "check": "DNSSEC", "domain": domain, "has_dnssec": False,
+        "has_ds": False, "chain_valid": None, **why,
+        "lookup_failed": True,
+    }
+
+
+# --- DKIM, one named selector ---
+
+def _lookup_dkim_selector(domain: str, selector: str) -> Dict[str, Any]:
+    """Read the one DKIM selector the operator named.
+
+    Three outcomes are kept apart: a key was found, the name has no key
+    (not found, or TXT without p=), and the lookup did not complete.
+    """
+    fqdn = f"{selector}._domainkey.{domain}"
+    # Counted before the lookup: the success branch never set it,
+    # so a found key sat beside "Tested 0 selectors".
+    raw: Dict[str, Any] = {"domain": domain, "found_selectors": [], "selector_queried": selector,
+            "tested_count": 1}
+    try:
+        # _get_resolver, not the bare module resolver: this is the
+        # only DNS call in the audit that skipped the shared answer
+        # cache and the shared timeout.
+        answers = _get_resolver().resolve(fqdn, "TXT")
+        # The alias target, if any: the evidence that attributes a
+        # selector1/selector2 key to Microsoft 365.
+        canon = str(getattr(answers, "canonical_name", "") or "").rstrip(".").lower()
+        # One joined string per rdata. Joining a record's own
+        # strings is right, that is how a TXT value over 255
+        # bytes is reassembled, but joining across records merges
+        # a domain verification token or a second key mid
+        # rotation into the key and nothing decodes. errors is
+        # set because a bare decode() raises UnicodeDecodeError,
+        # which the DNSException handler below does not catch and
+        # which would take the whole DKIM check down.
+        txts = [
+            "".join(
+                s.decode("utf-8", errors="replace") if isinstance(s, bytes) else str(s)
+                for s in rdata.strings
+            )
+            for rdata in answers
+        ]
+        # Chosen by the key record parser, not a "p=" substring:
+        # a valid record may write "p = ...", and a token ending
+        # in base64 padding or a DMARC record is not a key.
+        key_txts = dkim_key_records(txts)
+        if key_txts:
+            txt = key_txts[0]
+            key_analysis = analyze_dkim_key_strength(txt)
+            raw["found_selectors"].append({
+                "selector": selector, "record": txt,
+                "cname_target": canon if canon and canon != fqdn.lower() else None,
+                "key_type": key_analysis.get("key_type"),
+                "key_bits": key_analysis.get("key_bits"),
+            })
+            if len(key_txts) > 1:
+                raw.setdefault("issues", []).append({
+                    "severity": "warning",
+                    "issue": f"{len(key_txts)} DKIM keys published at {fqdn}",
+                    "plain_english": (
+                        DKIM_MULTIPLE_KEYS_TEXT.format(n=len(key_txts), fqdn=fqdn)
+                    ),
+                })
+        else:
+            # TXT is published at the name but none of it carries
+            # p=. RFC 6376 section 3.6.1 makes p= required, so this
+            # is a published, broken key (or not a DKIM record at
+            # all), not a selector this audit failed to find.
+            raw["selector_no_key"] = {"selector": selector, "records": txts}
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        # The name genuinely has no TXT record. "Not found" is a
+        # true statement about the domain here.
+        raw["selector_not_found"] = selector
+    except dns.exception.DNSException:
+        # SERVFAIL, REFUSED or a timeout. Nothing was learned, so
+        # "Selector 'x' not found. Verify the selector name is
+        # correct." was advice drawn from a query that never
+        # completed. Same distinction _lookup_txt draws with
+        # raise_on_failure for the apex and _dmarc lookups.
+        log.info("DKIM selector lookup did not complete for %s", fqdn)
+        raw["status"] = "unavailable"
+        raw["unavailable_reason"] = "dns_lookup_failed"
+        raw["lookup_target"] = fqdn
+    return raw
+
+# --- Sender map ---
+
+class _SenderMapRun:
+    """The sender map's one background run: started at most once, read once.
+
+    The map starts as soon as the DKIM check has its answer, beside the rest
+    of Phase 2, and not after the slowest of them. On a full audit the
+    certificate log read takes most of the wall clock, and the map used to
+    wait for it and then add its own seconds on top. It still starts after
+    DKIM: the map reads the selector answers the sweep cached.
+    """
+
+    def __init__(self, domain: str, deadline: Optional[float], in_scope: bool) -> None:
+        self.domain = domain
+        self.deadline = deadline
+        self.in_scope = in_scope
+        self._future: Any = None
+        self._budget = 0.0
+        self._started = 0.0
+
+    def start(self, raw_dkim: Optional[Dict[str, Any]]) -> None:
+        """Submit the map unless it has started, is out of scope or out of time."""
+        if self._future is not None or not self.in_scope or _deadline_passed(self.deadline):
+            return
+        # Doc 72: a zone that dropped the DKIM sweep's probes keeps dropping
+        # for seconds after, so the map would spend its whole budget on
+        # silence. It is not drawn, and the panel says the nameservers
+        # stopped answering.
+        if _dkim_queries_dropped(raw_dkim):
+            return
+        budget: float = SENDER_MAP_BUDGET
+        if self.deadline is not None:
+            budget = min(budget, self.deadline - time.monotonic())
+        if budget <= 0:
+            return
+        self._budget = budget
+        self._started = time.monotonic()
+        self._future = _shared_executor.submit(map_senders, self.domain, budget)
+
+    def result(self) -> Optional[SenderMap]:
+        """The finished map, or None when it never started, ran out of time
+        or failed. The vendor panel is then not assessed.
+        """
+        if self._future is None:
+            return None
+        try:
+            # map_senders keeps its own budget; this ceiling only guards a
+            # map that fails to give up.
+            return self._future.result(timeout=max(
+                0.0, self._started + self._budget + 2 - time.monotonic()))
+        except FuturesTimeoutError:
+            self._future.cancel()
+            log.warning("Sender map for %s exceeded its %gs budget", self.domain, self._budget)
+        except Exception:
+            log.debug("Sender map failed", exc_info=True)
+        return None
+
+
+def _dkim_queries_dropped(raw_dkim: Optional[Dict[str, Any]]) -> bool:
+    return (raw_dkim or {}).get("stopped_reason") == "queries_dropped"
+
+
+# --- APRF (draft standard) ---
+
+def _aprf_card(domain: str, raw_dkim: Optional[Dict[str, Any]],
+               tree_walk_result: Optional[Dict], deadline: Optional[float],
+               non_mail: bool) -> Card:
+    """Run the APRF check inside what is left of the deadline and build its
+    card. A check with no time left, or one that fails, reads as a lookup
+    that did not complete.
+    """
+    unread = {"lookup_failed": True,
+              "lookup_target": f"_aprf._domainkey.{domain.lower().rstrip('.')}"}
+    budget: float = CHECK_TIMEOUT
+    if deadline is not None:
+        budget = min(budget, deadline - time.monotonic())
+    raw_aprf = unread
+    if budget > 0:
+        try:
+            raw_aprf = _run_with_timeout(
+                _raw_check_aprf, domain, raw_dkim,
+                tree_walk_result, timeout=budget,
+            )
+        except Exception as e:
+            log.info("APRF check did not complete for %s: %s", domain, e)
+    return transform_aprf(raw_aprf, domain, non_mail=non_mail)
+
+
+# --- Defensive (non-mail) domains ---
+
+def _waive_mail_cards_on_defensive_domain(checks: List[Card], *, receives_no_mail: bool,
+                                          sends_no_mail: bool) -> None:
+    """Defensive domains intentionally do not send or receive mail, so their
+    mail cards do not show as failures or warnings.
+
+    Per direction, like the cards themselves: a defensive domain with null
+    SPF and a working MX still receives mail, so its inbound cards keep
+    their own verdicts.
+    """
+    waived: Set[str] = set()
+    if receives_no_mail:
+        waived |= {"MTA-STS", "TLS-RPT", "DANE"}
+    if sends_no_mail:
+        waived |= {"BIMI", "DKIM"}
+    for check in checks:
+        if check.get("name") in waived and check.get("status") not in ("pass", "absent"):
+            # DKIM is essential, so its waiver stays a pass. The optional
+            # protocols are absent, the same as their own non-mail cards.
+            check["status"] = "pass" if check["name"] == "DKIM" else "absent"
+            check["pill_label"] = PILL_NOT_APPLICABLE
+            check["verdict"] = "Not applicable (non-mail domain)"
+            check["fix"] = None
+            check["fix_records"] = None
+
+
+def _soften_warnings_on_absent_cards(checks: List[Card]) -> None:
+    """An absent card says nothing is wrong, so its rows cannot carry the
+    warning icon: "No DNSKEY records found" is the card's own fact, not a
+    second finding. Error rows stay, since they report something broken.
+    """
+    for check in checks:
+        if check.get("status") == "absent":
+            for detail in check.get("details") or []:
+                if detail.get("type") == "warning":
+                    detail["type"] = "info"
+
+
+def _regrade_dmarc_card_as_no_mail(checks: List[Card], raw_dmarc: Optional[Dict[str, Any]],
+                                   defensive_signals: List[str],
+                                   tree_walk_result: Optional[Dict],
+                                   scope: Optional[str]) -> None:
+    """Rebuild the DMARC card once the domain is known to be defensive.
+
+    The card names the signals actually present: null SPF with a working MX
+    is a domain that still receives mail.
+    """
+    if not raw_dmarc:
+        return
+    for i, card in enumerate(checks):
+        if card.get("name") == "DMARC":
+            checks[i] = transform_dmarc({**raw_dmarc, "no_mail_signals": list(defensive_signals)},
+                                        tree_walk=tree_walk_result, is_no_mail=True,
+                                        scope=scope)
+            break
+
+
+# --- DMARC alignment cross-check ---
+
+@dataclass(frozen=True)
+class _AlignmentFacts:
+    """What the DMARC alignment cross-check needs to know about a domain."""
+
+    policy: str
+    adkim: str
+    aspf: str
+    has_spf: bool
+    # DKIM is three-state, not a boolean. A selector publishing an empty p=
+    # is a retired key (RFC 6376 3.6.1), so revoked-only is not "has DKIM";
+    # google.com's five retired selectors once read as True. And probing that
+    # finds nothing establishes only that the guessed names did not resolve,
+    # so unconfirmed is not "no DKIM"; proton.me publishes three live keys
+    # behind a CNAME and once read as False. Both readings put a claim on
+    # the DMARC card that the DKIM card refuses to make.
+    has_live_dkim: bool
+    # A live key the DKIM card fails as unusable (it does not decode, it is
+    # under 1024 bits, receivers ignore the record) is no DKIM path.
+    has_usable_dkim: bool
+    selector_not_found: bool
+
+    @property
+    def enforcing(self) -> bool:
+        return self.policy in _ENFORCING_POLICIES
+
+    @property
+    def dkim_confirmed_absent(self) -> bool:
+        """True only when this audit settled the question. Probing cannot
+        prove absence, so "no DKIM" is assertable only when the operator
+        named a selector and it did not resolve, or when every key found is
+        one no receiver can use.
+        """
+        return self.selector_not_found or (self.has_live_dkim and not self.has_usable_dkim)
+
+    @property
+    def dkim_unconfirmed(self) -> bool:
+        return not self.has_usable_dkim and not self.dkim_confirmed_absent
+
+
+def _alignment_facts(raw_results: Dict[str, Any],
+                     tree_walk_result: Optional[Dict]) -> Optional[_AlignmentFacts]:
+    """Gather the cross-check's inputs, or None when it has nothing to say:
+    DMARC, SPF and DKIM have not all been read, no policy applies, or the
+    domain does not send mail.
+    """
+    raw_dmarc = raw_results.get("dmarc")
+    if not raw_dmarc or "spf" not in raw_results or "dkim" not in raw_results:
+        return None
+    raw_spf, raw_dkim = raw_results["spf"], raw_results["dkim"]
+    # Every finding reads "no SPF record" off an empty record field. When
+    # the SPF lookup did not complete that is unknown, not absent, and the
+    # cross-check would state it as a finding on the DMARC card.
+    if raw_spf.get("status") == "unavailable":
+        return None
+
+    walk = tree_walk_result or {}
+    own_record = bool(raw_dmarc.get("record"))
+    inherited = not own_record and bool(walk.get("policy_source")) and bool(walk.get("is_subdomain"))
+    if inherited:
+        policy = (walk.get("effective_policy") or "").lower()
+        # Alignment tags are NOT inherited per spec; defaults apply (relaxed)
+        adkim = aspf = "r"
+    elif own_record:
+        policy = (raw_dmarc.get("policy") or "").lower()
+        adkim = (raw_dmarc.get("adkim") or "r").lower()
+        aspf = (raw_dmarc.get("aspf") or "r").lower()
+    else:
+        return None
+
+    found = raw_dkim.get("found_selectors") or []
+    live, _revoked = _split_dkim_selectors(found)
+    facts = _AlignmentFacts(
+        policy=policy, adkim=adkim, aspf=aspf,
+        has_spf=bool(raw_spf.get("record")),
+        has_live_dkim=bool(live),
+        has_usable_dkim=bool(_usable_dkim_selectors(found)),
+        selector_not_found=bool(raw_dkim.get("selector_not_found")),
+    )
+
+    # Skip for non-mail / defensive DNS (null SPF + no DKIM = intentional).
+    # DMARC alignment is about outbound mail, so this follows the sending
+    # direction: a null MX beside an ordinary SPF record still sends.
+    spf_record = (raw_spf.get("record") or "").strip().lower()
+    if ((_publishes_null_mx(raw_results.get("mx")) and not _has_sending_spf(raw_spf))
+            or (spf_record == "v=spf1 -all" and not facts.has_usable_dkim)):
+        return None
+    return facts
+
+
+def _alignment_findings(facts: _AlignmentFacts) -> List[Dict[str, Any]]:
+    """Detail rows for a DMARC record whose alignment settings conflict with
+    the SPF and DKIM the domain actually publishes.
+    """
+    # 1. Enforcement with neither auth method: all mail will fail DMARC
+    if facts.enforcing and not facts.has_spf and facts.dkim_confirmed_absent:
+        return [{
+            "type": "error",
+            "text": (
+                f"DMARC policy is {facts.policy} but neither SPF nor DKIM is configured. "
+                f"All legitimate email will fail DMARC and be "
+                f"{'rejected' if facts.policy == 'reject' else 'sent to spam'}"
+            ),
+        }]
+
+    findings: List[Dict[str, Any]] = []
+
+    # 2. Strict DKIM alignment but no DKIM keys detected
+    if facts.adkim == "s" and facts.dkim_confirmed_absent:
+        findings.append({
+            "type": "warning",
+            "text": (
+                "Strict DKIM alignment (adkim=s) is set but "
+                + ("the DKIM key found is one receivers cannot use"
+                   if facts.has_live_dkim else
+                   "the selector you supplied publishes no key")
+                + ". DMARC can only pass via SPF "
+                "alignment. If mail forwarding breaks SPF, messages will fail DMARC"
+            ),
+        })
+    elif facts.adkim == "s" and facts.dkim_unconfirmed:
+        # The alignment question cannot be answered without knowing whether
+        # the domain signs. Say that, rather than asserting the absence the
+        # DKIM card explicitly refuses to assert.
+        findings.append({
+            "type": "info",
+            "text": (
+                "Strict DKIM alignment (adkim=s) is set. This audit could not "
+                "confirm a DKIM key by probing, so it cannot say whether DKIM "
+                "alignment is available. Re-run the audit at dns-audit.com with "
+                "the selector entered to settle it"
+            ),
+        })
+
+    # 3. Strict SPF alignment but no SPF record
+    if facts.aspf == "s" and not facts.has_spf:
+        findings.append({
+            "type": "warning",
+            "text": (
+                "Strict SPF alignment (aspf=s) is set but no SPF record found. "
+                "DMARC can only pass via DKIM alignment"
+            ),
+        })
+
+    # 4. Enforcement with a single auth method
+    #    (skipped when strict alignment already flagged the missing method above)
+    if facts.enforcing and facts.has_spf and facts.dkim_confirmed_absent and facts.adkim != "s":
+        findings.append({
+            "type": "info",
+            # Tagged so the reject note can replace it (result_transformer
+            # attach_reject_dkim_note); kept at p=quarantine.
+            "xc": "spf_only_path",
+            "text": (
+                "DMARC enforcement relies solely on SPF ("
+                + ("no usable DKIM key" if facts.has_live_dkim else "no DKIM detected")
+                + "). "
+                "Adding DKIM provides a second authentication path that survives mail forwarding"
+            ),
+        })
+    elif facts.enforcing and facts.has_spf and facts.dkim_unconfirmed and facts.adkim != "s":
+        # Not "relies solely on SPF": that asserts there is no DKIM, which
+        # probing cannot establish. The useful half of the advice survives
+        # without the claim, because SPF breaking on forwarding is true
+        # whether or not a second path exists.
+        findings.append({
+            "type": "info",
+            "xc": "spf_only_path",
+            "text": (
+                "DMARC enforcement has a working SPF path. This audit could not "
+                "confirm a DKIM key by probing, so it cannot say whether a second "
+                "path exists. DKIM is the one that survives mail forwarding"
+            ),
+        })
+    elif facts.enforcing and facts.has_usable_dkim and not facts.has_spf and facts.aspf != "s":
+        findings.append({
+            "type": "warning",
+            "text": (
+                "DMARC enforcement relies solely on DKIM (no SPF record). "
+                "Adding SPF provides defense-in-depth and is expected by receivers"
+            ),
+        })
+    return findings
+
+
+def _crosscheck_dmarc_alignment(checks: List[Card], raw_results: Dict[str, Any],
+                                tree_walk_result: Optional[Dict]) -> None:
+    """Put the alignment findings on the DMARC card and lower its status to
+    the worst of them: an error row fails the card, a warning row makes a
+    passing card a warning, an info row leaves the grade alone.
+    """
+    facts = _alignment_facts(raw_results, tree_walk_result)
+    if facts is None:
+        return
+    findings = _alignment_findings(facts)
+    card = _find_card(checks, "DMARC")
+    if not findings or card is None:
+        return
+    card["details"].extend(findings)
+    kinds = {finding["type"] for finding in findings}
+    downgrade = "fail" if "error" in kinds else "warn" if "warning" in kinds else None
+    if downgrade and _STATUS_RANK[downgrade] > _STATUS_RANK.get(card.get("status", "pass"), 0):
+        card["status"] = downgrade
+        # No longer a pass, so no longer graded for the scope's question.
+        card["graded_for_scope"] = None
+
+
+# --- SPF card: the services the sender map found ---
+
+@dataclass
+class _SpfVendorGaps:
+    """Detected services whose SPF include is not in the domain's record,
+    sorted by what the evidence says each one does.
+    """
+
+    # Seen sending as the domain: the include belongs in the record.
+    missing_vendors: List[str] = field(default_factory=list)
+    missing_includes: List[str] = field(default_factory=list)
+    # Seen only in MX: in use for receiving, and nothing shows it sends as
+    # the domain, so its include is a conditional note (issue 270).
+    receiving_vendors: List[str] = field(default_factory=list)
+    receiving_includes: List[str] = field(default_factory=list)
+    # Seen only by a DKIM key: it signs as the domain, but nothing shows it
+    # puts the domain in the envelope sender.
+    signing_vendors: List[str] = field(default_factory=list)
+    signing_includes: List[str] = field(default_factory=list)
+
+
+def _spf_vendor_gaps(vendors: List[Dict], domain: str, raw_spf: Dict[str, Any],
+                     current_spf: str) -> _SpfVendorGaps:
+    """Sort the detected services the SPF record does not cover."""
+    # A vendor counts as present when its include appears anywhere in the
+    # resolved tree, not only in the top-level record. A substring test on
+    # the top level missed vendors covered inside an include or a redirect
+    # target and suggested adding them a second time.
+    tree_names = _spf_tree_names(current_spf, raw_spf.get("spf_recursive"))
+    spf_open = bool(raw_spf.get("open_terms")
+                    or (raw_spf.get("all_mechanism") or "").lower() in ("+all", "all"))
+    gaps = _SpfVendorGaps()
+    for v in vendors:
+        # A reporting service (found only as a DMARC or TLS-RPT report
+        # address) receives reports, and a verification token alone is an
+        # account with nothing set up to send: neither sends as the domain.
+        # A bounce or tracking CNAME alone puts the sending on a subdomain.
+        if not _needs_apex_spf_include(v):
+            continue
+        if _seen_only_below(v, domain):
+            continue
+        # The map already found the vendor in this record: an include, a
+        # range it owns inside a flattened record, or a pass for one of its
+        # addresses. allbirds.com publishes EasyDMARC's flattened record and
+        # was told to check four services with EasyDMARC. An open record
+        # (+all, or a term that passes every address) passes every vendor,
+        # which says nothing about whether the record names it: the closing
+        # record would drop it (#449).
+        if _spf_signal_at(v, domain) and not spf_open:
+            continue
+        spf_inc = spf_include(v["name"])
+        if not spf_inc or _vendor_in_spf_tree(v["name"], spf_inc, tree_names):
+            continue
+        if _receiving_only(v):
+            gaps.receiving_vendors.append(v["name"])
+            gaps.receiving_includes.append(spf_inc)
+        elif _signs_only(v, domain):
+            gaps.signing_vendors.append(v["name"])
+            gaps.signing_includes.append(spf_inc)
+        else:
+            gaps.missing_vendors.append(v["name"])
+            gaps.missing_includes.append(spf_inc)
+    return gaps
+
+
+def _conditional_include_notes(gaps: _SpfVendorGaps) -> str:
+    """What the SPF card says about services seen only receiving or only
+    signing: their include belongs in the record if they also send.
+    """
+    notes = []
+    if gaps.receiving_vendors:
+        one = len(gaps.receiving_vendors) == 1
+        notes.append(
+            f"<strong>Receiving mail at:</strong> {_e(', '.join(gaps.receiving_vendors))}. "
+            f"If {'this service' if one else 'any of these services'} also sends your mail, "
+            f"{'its include' if one else 'their includes'} ({_e(' '.join(gaps.receiving_includes))}) "
+            f"{'belongs' if one else 'belong'} in your SPF record."
+        )
+    if gaps.signing_vendors:
+        one = len(gaps.signing_vendors) == 1
+        notes.append(
+            f"<strong>Signing your mail:</strong> {_e(', '.join(gaps.signing_vendors))}. "
+            f"A DKIM key shows {'this service signs' if one else 'these services sign'} "
+            f"as your domain, not that {'it sends' if one else 'they send'} with your domain "
+            f"as the envelope sender, the address SPF checks. "
+            + (f"If it does, its include ({_e(gaps.signing_includes[0])}) belongs in your SPF record."
+               if one else
+               f"Any that does needs its include in your SPF record: "
+               f"{_e(' '.join(gaps.signing_includes))}.")
+        )
+    return "<br><br>".join(notes)
+
+
+def _hosted_spf_hint(vendors: List[str], managed_by: str) -> str:
+    """The record authorizes through a hosted SPF service or a macro include,
+    which can cover a vendor without naming it: point at the service.
+    """
+    one = len(vendors) == 1
+    vendor_list = ", ".join(vendors)
+    where = ("the service that operates it" if managed_by == "a macro include"
+             else _e(managed_by))
+    return (
+        f"<strong>Detected services:</strong> {_e(vendor_list)}<br><br>"
+        f"This SPF record uses {_e(managed_by)}, which can authorize "
+        f"{_e(vendor_list)} without naming {'it' if one else 'them'} "
+        f"here. Check that {_e(vendor_list)} {'is' if one else 'are'} "
+        f"enabled with {where} rather than adding includes to this record."
+    )
+
+
+def _projected_spf_lookups(raw_spf: Dict[str, Any], includes: List[str],
+                           deadline: Optional[float]) -> Tuple[int, bool]:
+    """What the record would cost with these includes added, and whether
+    that count is unknown (a walk did not finish, or time ran out).
+    """
+    projected = raw_spf.get("lookup_count") or 0
+    unknown = bool(raw_spf.get("spf_indeterminate"))
+    for inc in includes:
+        if _deadline_passed(deadline):
+            return projected, True
+        # count_spf_lookups walks a whole tree synchronously, so it runs
+        # inside the audit's remaining budget; a timeout makes the count
+        # unknown and suppresses the suggestion.
+        budget: float = CHECK_TIMEOUT
+        if deadline is not None:
+            budget = min(budget, max(deadline - time.monotonic(), 0.1))
+        try:
+            cost, inc_unknown = _run_with_timeout(_spf_include_cost, inc, timeout=budget)
+        except Exception:
+            log.debug("Could not count lookups for %s", inc, exc_info=True)
+            return projected, True
+        projected += cost
+        unknown = unknown or inc_unknown
+    return projected, unknown
+
+
+def _spf_base_is_unsafe(raw_spf: Dict[str, Any]) -> bool:
+    """A record that is itself broken or open is no base for a suggestion
+    (#341): two records or an unreadable one leave the current record empty,
+    and the suggestion dropped every published term; +all and syntax errors
+    were carried into the suggestion. The plan's row fixes that record first.
+    """
+    return bool(
+        raw_spf.get("multiple_records") or raw_spf.get("malformed_record")
+        or raw_spf.get("repaired_record") or raw_spf.get("syntax_errors")
+        or raw_spf.get("open_terms")
+        or raw_spf.get("all_mechanism") == "+all"
+        or any(i.get("severity") == "error"
+               for i in raw_spf.get("issues") or []))
+
+
+def _missing_include_hint(card: Card, raw_spf: Dict[str, Any], current_spf: str,
+                          gaps: _SpfVendorGaps, deadline: Optional[float]) -> str:
+    """The SPF card's note for services that send as the domain and are not
+    in its record. Sets the card's suggested record when one is safe to offer.
+    """
+    includes, vendors = gaps.missing_includes, gaps.missing_vendors
+    vendor_list = ", ".join(vendors)
+    hint = f"<strong>Detected services:</strong> {_e(vendor_list)}"
+
+    # RFC 7208 section 4.6.4: past 10 lookups every message fails SPF with a
+    # PermError. Count what the record would cost with the new includes and
+    # never suggest one past the limit.
+    projected, count_unknown = _projected_spf_lookups(raw_spf, includes, deadline)
+    if projected > SPF_LOOKUP_LIMIT:
+        return hint + (
+            f"<br><br>{_e(vendor_list)} "
+            f"{'is' if len(vendors) == 1 else 'are'} not authorized "
+            f"in this SPF record, and the record has no lookup budget left. "
+            f"Adding {_e(' '.join(includes))} would take it to "
+            f"{projected} DNS lookups, past the limit of 10 (RFC 7208 section "
+            f"4.6.4). Receivers would return PermError, and some or all of your mail would fail SPF, "
+            f"depending on the order of the record. Free up lookups before adding it. " + ARTICLE_SPF_LOOKUPS
+        )
+    if count_unknown:
+        return hint
+
+    # The plan's closing record for +all keeps these (#449).
+    card["detected_includes"] = list(includes)
+    card["detected_senders"] = list(vendors)
+    terms = _spf_terms(current_spf)
+    unsafe_base = _spf_base_is_unsafe(raw_spf)
+    # The vendor's include is there with a ?, ~ or - qualifier. A second
+    # copy after it never takes effect: the first matching mechanism decides
+    # (RFC 7208 section 4.6.2).
+    wanted = {inc.lower() for inc in includes}
+    qualified = [t for t in terms if t[:1] in "?~-" and t[1:].lower() in wanted]
+    # Built from the operator's own terms, so ip4, a, mx and exists survive
+    # alongside the new includes.
+    suggested = None if (unsafe_base or qualified) else _build_suggested_spf(
+        current_spf, includes, raw_spf.get("all_mechanism"))
+    if qualified and not unsafe_base:
+        hint += (
+            f"<br><br>The record lists {_e(' '.join(qualified))}, which does "
+            f"not authorize that service: only an include with no qualifier "
+            f"(or +) gives its servers an SPF pass. Remove the "
+            f"{_e(qualified[0][:1])} in front of it."
+        )
+    redirect_target = next(
+        (t.split("=", 1)[1] for t in terms if t.lower().startswith("redirect=")),
+        None,
+    )
+    if suggested:
+        card["suggested_record"] = suggested
+        hint += (
+            f"<br><br><strong>Suggested SPF record:</strong><br>"
+            f"<code>{_e(suggested)}</code>"
+        )
+    elif redirect_target:
+        hint += (
+            f"<br><br>This record hands SPF evaluation to "
+            f"<strong>{_e(redirect_target)}</strong> with redirect=, so "
+            f"add {_e(' '.join(includes))} to the record published "
+            f"there rather than to this one."
+        )
+    return hint
+
+
+def _add_vendor_hints_to_spf_card(checks: List[Card], raw_spf: Dict[str, Any],
+                                  vendors: List[Dict], domain: str,
+                                  deadline: Optional[float]) -> None:
+    """Tell the SPF card about detected services its record does not cover.
+
+    Skipped when the SPF lookup did not complete: _build_suggested_spf
+    treats an empty current record as "no SPF published" and offers a
+    from-scratch record, which would be a lossy replacement for whatever
+    the domain actually publishes.
+    """
+    if not vendors or raw_spf.get("status") == "unavailable":
+        return
+    current_spf = raw_spf.get("record", "") or ""
+    gaps = _spf_vendor_gaps(vendors, domain, raw_spf, current_spf)
+    managed_by = _spf_managed_by(current_spf)
+    # A hosted SPF service can authorize the receiving-only and signing-only
+    # vendors without naming them, so a record that uses one gets no note.
+    conditional = "" if managed_by else _conditional_include_notes(gaps)
+    card = _find_card(checks, "SPF")
+    if card is None:
+        return
+    if gaps.missing_includes and managed_by:
+        _prepend_fix(card, _hosted_spf_hint(gaps.missing_vendors, managed_by))
+    elif gaps.missing_includes:
+        hint = _missing_include_hint(card, raw_spf, current_spf, gaps, deadline)
+        _prepend_fix(card, hint + ("<br><br>" + conditional if conditional else ""))
+    elif conditional:
+        _prepend_fix(card, conditional)
+
+
+# --- Closing steps ---
+
+def _fill_default_pills(checks: List[Card]) -> None:
+    """Every card carries a pill: its own, or the default for its status."""
+    for check in checks:
+        if not check.get("pill_label"):
+            check["pill_label"] = _DEFAULT_PILLS.get(check.get("status"), check.get("status", ""))
+
+
+def _build_advisories(domain: str, errors: List[str]) -> List[Dict[str, str]]:
+    """Notes about the audit itself, shown above the cards."""
+    advisories = []
+    labels = domain.split(".")
+    if labels[0] == "www" and len(labels) > 2:
+        root_domain = ".".join(labels[1:])
+        advisories.append({
+            "type": "info",
+            "title": "Auditing www subdomain",
+            "message": (
+                f"You are auditing the www subdomain. "
+                f"To audit the root domain, use {root_domain}."
+            ),
+        })
+    # Partial results: some checks timed out or errored.
+    if errors:
+        advisories.append({
+            "type": "warning",
+            "title": "Incomplete results",
+            "message": (
+                "Some DNS queries timed out or failed. Results may be incomplete. "
+                "Try again in a few minutes."
+            ),
+        })
+    return advisories
+
+
+def _audit_subdomain_section(domain: str, raw_dmarc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Probe the common subdomains and read them against the DMARC policy."""
+    try:
+        probes = _run_with_timeout(_audit_subdomains, domain, timeout=CHECK_TIMEOUT)
+    except Exception as e:
+        log.warning("Subdomain audit failed: %s", e, exc_info=True)
+        return None
+    if not probes:
+        return None
+    return build_subdomain_audit(
+        probes,
+        policy=raw_dmarc.get("policy"),
+        sp=raw_dmarc.get("sp"),
+        np=raw_dmarc.get("np"),
+        has_record=bool(raw_dmarc.get("record")),
+    )
+
+
+def _track_record_changes(domain: str, raw_results: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Store this audit's records and report what changed since the last one."""
+    # Whether anything was stored for this domain before this audit: the
+    # snapshot written below would otherwise make every audit look like a
+    # later one, and the page's "now tracked" line would never show.
+    try:
+        first_tracked_audit = not get_all_history(domain, limit_per_type=1)
+    except Exception:
+        first_tracked_audit = False
+
+    try:
+        store_audit_snapshots(domain, raw_results)
+        purge_old_snapshots()
+    except Exception as e:
+        log.debug("Snapshot storage failed: %s", e)
+
+    record_history = {}
+    try:
+        record_history = get_all_history(domain)
+    except Exception as e:
+        log.debug("History retrieval failed: %s", e)
+
+    change_detection = build_change_detection(raw_results, record_history)
+    if first_tracked_audit:
+        return {"status": "first_audit", "changes": []}
+    return change_detection
+
+
+def _add_cards_for_checks_never_run(checks: List[Card], domain: str, scope_set: Any) -> None:
+    """A deadline that ran out skips whole phases rather than raising, so a
+    scoped-in check can finish the audit having never run at all: not timed
+    out, just never attempted. That is still "did not complete", the same
+    state a single check's own timeout produces, so it gets the same card
+    rather than silently missing from the result.
+    """
+    present = {c.get("name") for c in checks}
+    _stub_subjects = [
+        ("dmarc", "DMARC", "DMARC record"),
+        ("mx", "MX Records", "MX records"),
+        ("spf", "SPF", "SPF record"),
+        ("dkim", "DKIM", "DKIM public key"),
+        ("mta_sts", "MTA-STS", "MTA-STS policy record"),
+        ("tls_rpt", "TLS-RPT", "TLS-RPT record"),
+        ("bimi", "BIMI", "BIMI record"),
+        ("dnssec", "DNSSEC", "DNSSEC records"),
+        ("caa", "CAA", "CAA records"),
+        ("nameservers", "Nameservers", "nameserver records"),
+        ("dane", "DANE", "MX records, which DANE is keyed on"),
+        ("ct", "Certificate Transparency", "certificate transparency logs"),
+    ]
+    for check_key, display_name, subject in _stub_subjects:
+        if _should_include(check_key, scope_set) and display_name not in present:
+            checks.append(_lookup_unavailable_card(
+                display_name, {"domain": domain}, subject,
+            ))
+
+
 def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                    scope: Optional[str] = None,
                    progress_callback=None,
@@ -6488,21 +7456,27 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         a single check's own timeout already reports, not a new state.
     """
     start_time = datetime.now(timezone.utc)
-    checks = []
-    raw_results = {}
-    errors = []
+    checks: List[Card] = []
+    raw_results: Dict[str, Any] = {}
+    errors: List[str] = []
 
     def _time_up() -> bool:
-        return deadline is not None and time.monotonic() >= deadline
+        return _deadline_passed(deadline)
+
+    def _failure_card(label: str, card_name: str, exc: Exception) -> Card:
+        """Record a check that did not complete and return the card for it."""
+        if isinstance(exc, FuturesTimeoutError):
+            errors.append(f"{label}: timed out")
+            return _timeout_card(card_name)
+        log.warning("%s check failed: %s", label, exc, exc_info=exc)
+        errors.append(f"{label}: check failed")
+        return _error_card(card_name, exc)
 
     # Resolve scope to a set of check keys (None = run everything)
     scope = resolve_scope(scope)
     scope_set = SCOPE_CHECKS.get(scope) if scope else None
     total_checks = _count_checks_for_scope(scope_set)
     completed = 0
-
-    # Initialize is_defensive early to avoid NameError
-    is_defensive = False
 
     def _notify(step_name):
         nonlocal completed
@@ -6561,7 +7535,7 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         _notify("Tree Walk")
 
     # --- 1. DMARC ---
-    report_auth = None
+    report_auth: Optional[Dict[str, Any]] = None
     if "dmarc" in _phase1:
         try:
             raw_dmarc = _await("dmarc")
@@ -6569,57 +7543,17 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             _enrich_dmarc_inheritance(raw_dmarc, domain, tree_walk_result)
             raw_results["dmarc"] = raw_dmarc
 
-            # --- DMARC Report Authorization (RFC 7489 S7.1) ---
-            # Must run BEFORE transform_dmarc: the card is built from a
-            # snapshot of raw_dmarc, so report_destinations and
-            # report_auth_issues have to be attached first or the card
-            # never sees them.
-            # An inherited record's destinations are checked against the
-            # domain the policy came from (RFC 9990 section 4, #454).
-            _report_src = raw_dmarc
-            _policy_domain = None
-            if (not raw_dmarc.get("record") and raw_dmarc.get("inherited_record")
-                    and raw_dmarc.get("inherited_from")):
-                _inh_tags: Dict[str, str] = {}
-                for _part in str(raw_dmarc["inherited_record"]).split(";"):
-                    _k, _sep, _v = _part.partition("=")
-                    if _sep:
-                        _inh_tags.setdefault(_k.strip().lower(), _v.strip())
-                _report_src = {"rua": _inh_tags.get("rua"), "ruf": _inh_tags.get("ruf")}
-                _policy_domain = raw_dmarc["inherited_from"]
-            if ((raw_dmarc.get("record") or _policy_domain)
-                    and (_report_src.get("rua") or _report_src.get("ruf"))):
-                try:
-                    report_auth = _run_with_timeout(
-                        _check_report_authorization, domain, _report_src,
-                        tree_walk_result, _policy_domain, timeout=10,
-                    )
-                    if report_auth:
-                        raw_dmarc["report_destinations"] = report_auth["report_destinations"]
-                        raw_dmarc["ruf_provider_note"] = report_auth.get("ruf_provider_note", False)
-                        # Popped: the issues join the DMARC card's own, and the
-                        # report_chain section in the response does not repeat them.
-                        raw_dmarc["issues"].extend(report_auth.pop("report_auth_issues", []))
-                except Exception:
-                    # The section used to vanish here with no note, so a
-                    # domain whose reports really are going to an
-                    # unauthorized destination looked identical to one that
-                    # was never checked. Mark it indeterminate instead.
-                    log.debug("Report auth enrichment failed", exc_info=True)
-                    raw_dmarc["report_auth_indeterminate"] = True
+            report_auth = _attach_report_authorization(raw_dmarc, domain, tree_walk_result)
 
             if _should_include("dmarc", scope_set):
-                checks.append(transform_dmarc(raw_dmarc, tree_walk=tree_walk_result, is_no_mail=is_defensive,
+                # Graded as a mail domain here. The card is rebuilt below if
+                # the finished results show a defensive, non-mail domain.
+                checks.append(transform_dmarc(raw_dmarc, tree_walk=tree_walk_result, is_no_mail=False,
                                               scope=scope))
-        except FuturesTimeoutError:
-            errors.append("DMARC: timed out")
-            if _should_include("dmarc", scope_set):
-                checks.append(_timeout_card("DMARC"))
         except Exception as e:
-            log.warning("DMARC check failed: %s", e, exc_info=True)
-            errors.append("DMARC: check failed")
+            failed = _failure_card("DMARC", "DMARC", e)
             if _should_include("dmarc", scope_set):
-                checks.append(_error_card("DMARC", e))
+                checks.append(failed)
         _notify("DMARC")
 
     # Asked at most once, and only when a card is about to offer a null
@@ -6641,18 +7575,14 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                 raw_mx["cname_target"] = _domain_cname()
             if _should_include("mx", scope_set):
                 checks.append(transform_mx(raw_mx))
-        except FuturesTimeoutError:
-            errors.append("MX: timed out")
-            if _should_include("mx", scope_set):
-                checks.append(_timeout_card("MX Records"))
         except Exception as e:
-            log.warning("MX check failed: %s", e, exc_info=True)
-            errors.append("MX: check failed")
+            failed = _failure_card("MX", "MX Records", e)
             if _should_include("mx", scope_set):
-                checks.append(_error_card("MX Records", e))
+                checks.append(failed)
         _notify("MX")
 
-    has_mx = bool(raw_results.get("mx", {}).get("records")) or bool(raw_results.get("mx", {}).get("mx_details"))
+    # MX hosts this audit actually read: what the anomalies and the plan need.
+    mx_seen = bool(raw_results.get("mx", {}).get("records")) or bool(raw_results.get("mx", {}).get("mx_details"))
     # An MX lookup that did not complete (SERVFAIL, timeout, an error on our
     # side) is not "no MX records". The cards that grade a domain without MX
     # differently (SPF "No mail", MTA-STS and TLS-RPT "Does not apply") grade
@@ -6661,7 +7591,7 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
     mx_unread = needs_mx and (
         _mx_read is None or _mx_read.get("status") == "unavailable"
         or bool(_mx_read.get("timed_out")))
-    has_mx = has_mx or mx_unread
+    has_mx = mx_seen or mx_unread
 
     # --- 3. SPF ---
     spf_record = None
@@ -6675,73 +7605,24 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                 raw_spf["cname_target"] = _domain_cname()
             if _should_include("spf", scope_set):
                 checks.append(transform_spf(raw_spf, has_mx=has_mx))
-        except FuturesTimeoutError:
-            errors.append("SPF: timed out")
-            if _should_include("spf", scope_set):
-                checks.append(_timeout_card("SPF"))
         except Exception as e:
-            log.warning("SPF check failed: %s", e, exc_info=True)
-            errors.append("SPF: check failed")
+            failed = _failure_card("SPF", "SPF", e)
             if _should_include("spf", scope_set):
-                checks.append(_error_card("SPF", e))
+                checks.append(failed)
         _notify("SPF")
 
-    # --- SPF Execution Trace (post-processor, zero DNS queries) ---
-    spf_execution = None
-    raw_spf = raw_results.get("spf")
-    if raw_spf and raw_spf.get("spf_recursive"):
-        try:
-            from spf_execution_engine import build_spf_execution_trace
-            spf_execution = build_spf_execution_trace(
-                raw_spf["spf_recursive"], raw_spf.get("record")
-            )
-        except Exception:
-            log.debug("SPF execution trace failed", exc_info=True)
-
-    # --- SPF Include Tree (post-processor, zero DNS queries) ---
-    spf_tree_viz = None
-    raw_spf = raw_results.get("spf")
-    if raw_spf and raw_spf.get("spf_recursive"):
-        try:
-            from spf_execution_engine import build_spf_tree_viz
-            spf_tree_viz = build_spf_tree_viz(raw_spf["spf_recursive"])
-        except Exception:
-            log.debug("SPF tree viz failed", exc_info=True)
+    spf_execution, spf_tree_viz = _spf_views(raw_results.get("spf"))
 
     # ================================================================
     # Phase 2: Parallel checks (all inputs from Phase 1 are ready)
     # ================================================================
-    _bimi_dmarc = raw_results.get("dmarc") or {}
-    _bimi_dmarc_found = bool(_bimi_dmarc.get("record")) or bool(_bimi_dmarc.get("inherited_policy"))
-    _bimi_dmarc_policy = (_bimi_dmarc.get("policy") or _bimi_dmarc.get("inherited_policy") or "").lower() or None
-    _bimi_dmarc_enforcing = _bimi_dmarc_policy in ("quarantine", "reject")
-    _bimi_org = _report_org_domain(domain, tree_walk_result)
-    try:
-        _bimi_blockers = _bimi_dmarc_blockers(domain, _bimi_dmarc, tree_walk_result, _bimi_org)
-    except Exception:
-        log.warning("BIMI DMARC prerequisite read failed", exc_info=True)
-        _bimi_blockers = []
-
     # Positive non-mail declarations, per direction (see _receives_no_mail).
     # Absent MX alone never waives DKIM / MTA-STS / TLS-RPT / BIMI:
     # send-only subdomains have no MX and still send real mail.
     receives_no_mail = _receives_no_mail(raw_results.get("mx"), raw_results.get("spf"))
     sends_no_mail = _sends_no_mail(raw_results.get("mx"), raw_results.get("spf"))
 
-    # A null MX beside an SPF record that authorizes a sender: the domain
-    # sends mail from an address that cannot take a reply or a bounce.
-    # RFC 7505 section 4.2 says such a domain SHOULD NOT publish a null MX
-    # and "risks having its mail rejected". A note on the card, not a grade:
-    # the null MX itself is published correctly.
-    if _publishes_null_mx(raw_results.get("mx")) and _has_sending_spf(raw_results.get("spf")):
-        for check in checks:
-            if check.get("name") == "MX Records" and check.get("status") == "pass":
-                check["details"].append({"type": "info", "text": (
-                    "This domain's SPF record authorizes a sender, so it appears to "
-                    "send mail, and its null MX says replies and bounces to that mail "
-                    "cannot be delivered. Some receivers refuse mail whose sender "
-                    "address cannot receive: RFC 7505 section 4.2 says a domain used "
-                    "in sender addresses should not publish a null MX.")})
+    _note_null_mx_on_sending_domain(checks, raw_results)
 
     # DNSSEC is hoisted out of Phase 2 because DANE needs its verdict.
     #
@@ -6767,26 +7648,14 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             raw_results["dnssec"] = _dnssec_raw
         except FuturesTimeoutError:
             _dnssec_error = "timeout"
-            # Recorded rather than left absent, so DANE does not take its guard
-            # branch and run the whole check a second time after the budget has
-            # already blown. lookup_failed is what stops DANE reading these
-            # False values as facts: nothing was learned, so "has_dnssec: False"
-            # here means "not established", not "not published".
-            raw_results["dnssec"] = {
-                "check": "DNSSEC", "domain": domain, "has_dnssec": False,
-                "has_ds": False, "chain_valid": None, "timed_out": True,
-                "lookup_failed": True,
-            }
+            raw_results["dnssec"] = _dnssec_not_established(domain, timed_out=True)
         except Exception as e:
             _dnssec_error = e
-            raw_results["dnssec"] = {
-                "check": "DNSSEC", "domain": domain, "has_dnssec": False,
-                "has_ds": False, "chain_valid": None, "error": str(e),
-                "lookup_failed": True,
-            }
+            raw_results["dnssec"] = _dnssec_not_established(domain, error=str(e))
 
-    # Define each independent check as (key, run_func, transform_func, label, extra_kwargs)
-    _parallel_checks = []
+    # Each independent check is (key, run, transform, label). The label names
+    # the card a timeout or an error produces.
+    _parallel_checks: List[Tuple[str, Any, Any, str]] = []
 
     if _should_include("mta_sts", scope_set):
         _parallel_checks.append(("mta_sts",
@@ -6801,17 +7670,9 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             "TLS-RPT"))
 
     if _should_include("bimi", scope_set):
-        _bimi_enforcing = _bimi_dmarc_enforcing  # capture for closure
-        _bimi_found = _bimi_dmarc_found  # capture for closure
-        _bimi_pct = _bimi_dmarc.get("pct")  # capture for closure
-        _bimi_policy = _bimi_dmarc_policy  # capture for closure
+        _bimi_context = _bimi_dmarc_context(domain, raw_results.get("dmarc") or {}, tree_walk_result)
         _parallel_checks.append(("bimi",
-            lambda: check_bimi(domain, dmarc_enforcing_override=_bimi_enforcing,
-                                dmarc_found_override=_bimi_found,
-                                dmarc_pct_override=_bimi_pct,
-                                dmarc_policy_override=_bimi_policy,
-                                org_domain=_bimi_org,
-                                dmarc_blockers_override=_bimi_blockers),
+            lambda: check_bimi(domain, **_bimi_context),
             lambda raw: transform_bimi(raw, domain, has_mx=has_mx, non_mail=sends_no_mail),
             "BIMI"))
 
@@ -6854,78 +7715,8 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
     if _should_include("dkim", scope_set):
         if dkim_selector and dkim_selector.strip():
             _dkim_sel = dkim_selector.strip()
-            def _run_dkim_direct():
-                _fqdn = f"{_dkim_sel}._domainkey.{domain}"
-                # Counted before the lookup: the success branch never set it,
-                # so a found key sat beside "Tested 0 selectors".
-                _raw = {"domain": domain, "found_selectors": [], "selector_queried": _dkim_sel,
-                        "tested_count": 1}
-                try:
-                    # _get_resolver, not the bare module resolver: this is the
-                    # only DNS call in the audit that skipped the shared answer
-                    # cache and the shared timeout.
-                    answers = _get_resolver().resolve(_fqdn, "TXT")
-                    # The alias target, if any: the evidence that attributes a
-                    # selector1/selector2 key to Microsoft 365.
-                    _canon = str(getattr(answers, "canonical_name", "") or "").rstrip(".").lower()
-                    # One joined string per rdata. Joining a record's own
-                    # strings is right, that is how a TXT value over 255
-                    # bytes is reassembled, but joining across records merges
-                    # a domain verification token or a second key mid
-                    # rotation into the key and nothing decodes. errors is
-                    # set because a bare decode() raises UnicodeDecodeError,
-                    # which the DNSException handler below does not catch and
-                    # which would take the whole DKIM check down.
-                    _txts = [
-                        "".join(
-                            s.decode("utf-8", errors="replace") if isinstance(s, bytes) else str(s)
-                            for s in rdata.strings
-                        )
-                        for rdata in answers
-                    ]
-                    # Chosen by the key record parser, not a "p=" substring:
-                    # a valid record may write "p = ...", and a token ending
-                    # in base64 padding or a DMARC record is not a key.
-                    _key_txts = dkim_key_records(_txts)
-                    if _key_txts:
-                        txt = _key_txts[0]
-                        key_analysis = analyze_dkim_key_strength(txt)
-                        _raw["found_selectors"].append({
-                            "selector": _dkim_sel, "record": txt,
-                            "cname_target": _canon if _canon and _canon != _fqdn.lower() else None,
-                            "key_type": key_analysis.get("key_type"),
-                            "key_bits": key_analysis.get("key_bits"),
-                        })
-                        if len(_key_txts) > 1:
-                            _raw.setdefault("issues", []).append({
-                                "severity": "warning",
-                                "issue": f"{len(_key_txts)} DKIM keys published at {_fqdn}",
-                                "plain_english": (
-                                    DKIM_MULTIPLE_KEYS_TEXT.format(n=len(_key_txts), fqdn=_fqdn)
-                                ),
-                            })
-                    else:
-                        # TXT is published at the name but none of it carries
-                        # p=. RFC 6376 section 3.6.1 makes p= required, so this
-                        # is a published, broken key (or not a DKIM record at
-                        # all), not a selector this audit failed to find.
-                        _raw["selector_no_key"] = {"selector": _dkim_sel, "records": _txts}
-                except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
-                    # The name genuinely has no TXT record. "Not found" is a
-                    # true statement about the domain here.
-                    _raw["selector_not_found"] = _dkim_sel
-                except dns.exception.DNSException:
-                    # SERVFAIL, REFUSED or a timeout. Nothing was learned, so
-                    # "Selector 'x' not found. Verify the selector name is
-                    # correct." was advice drawn from a query that never
-                    # completed. Same distinction _lookup_txt draws with
-                    # raise_on_failure for the apex and _dmarc lookups.
-                    log.info("DKIM selector lookup did not complete for %s", _fqdn)
-                    _raw["status"] = "unavailable"
-                    _raw["unavailable_reason"] = "dns_lookup_failed"
-                    _raw["lookup_target"] = _fqdn
-                return _raw
-            _parallel_checks.append(("dkim", _run_dkim_direct,
+            _parallel_checks.append(("dkim",
+                lambda: _lookup_dkim_selector(domain, _dkim_sel),
                 lambda raw: transform_dkim(raw, domain, has_mx=has_mx, non_mail=sends_no_mail), "DKIM"))
         else:
             _spf_rec = spf_record  # capture
@@ -6941,12 +7732,10 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             def _dkim_progress(found_count):
                 if progress_callback:
                     progress_callback(f"DKIM:{found_count}", completed, total_checks)
-            def _run_dkim_smart():
-                _raw = smart_dkim_check(domain, _spf_rec, mx_hosts=_mx_hosts,
-                                        progress_callback=_dkim_progress,
-                                        executor=_dkim_executor)
-                return _raw
-            _parallel_checks.append(("dkim", _run_dkim_smart,
+            _parallel_checks.append(("dkim",
+                lambda: smart_dkim_check(domain, _spf_rec, mx_hosts=_mx_hosts,
+                                         progress_callback=_dkim_progress,
+                                         executor=_dkim_executor),
                 lambda raw: transform_dkim(raw, domain, has_mx=has_mx, non_mail=sends_no_mail), "DKIM"))
 
     if _should_include("ct", scope_set):
@@ -6955,7 +7744,6 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             lambda: _raw_check_ct(domain, _ct_raw),
             lambda raw: transform_ct(raw, domain),
             "Certificate Transparency"))
-
 
     # Submit all Phase 2 checks in parallel. None if the deadline already
     # passed in Phase 1: every one of these would need the same "did not
@@ -6969,43 +7757,20 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             _p2_futures[future] = (key, transform_fn, label)
 
     # --- Sender map (Sendermap), started here and read after Phase 2 ---
-    # The map starts as soon as the DKIM check has its answer, beside the
-    # rest of Phase 2, and no longer after the slowest of them. On a full
-    # audit the certificate log read takes most of the wall clock, and the
-    # map used to wait for it and then add its own seconds on top. It still
-    # starts after DKIM: the map reads the selector answers the sweep cached,
-    # and a zone that dropped the sweep's probes gets no map (Doc 72).
-    sender_map = None
+    # Started once DKIM has its answer (see _SenderMapRun); with no DKIM
+    # check in this run there is nothing to wait for.
     _email_checks = {"dmarc", "spf", "dkim", "mx"}
     _map_in_scope = scope_set is None or bool(scope_set & _email_checks)
-    _map_run: Dict[str, Any] = {}
-
-    def _start_map():
-        if _map_run or not _map_in_scope or _time_up():
-            return
-        # Doc 72: a zone that dropped the DKIM sweep's probes keeps dropping
-        # for seconds after, so the map would spend its whole budget on
-        # silence. It is not drawn, and the panel says the nameservers
-        # stopped answering.
-        if (raw_results.get("dkim") or {}).get("stopped_reason") == "queries_dropped":
-            return
-        budget: float = SENDER_MAP_BUDGET
-        if deadline is not None:
-            budget = min(budget, deadline - time.monotonic())
-        if budget <= 0:
-            return
-        _map_run["budget"] = budget
-        _map_run["started"] = time.monotonic()
-        _map_run["future"] = _shared_executor.submit(map_senders, domain, budget)
-
+    sender_map_run = _SenderMapRun(domain, deadline, _map_in_scope)
     if not any(key == "dkim" for key, _t, _l in _p2_futures.values()):
-        _start_map()
+        sender_map_run.start(raw_results.get("dkim"))
 
     # Desired card ordering (DKIM inserted at position 2 later)
     _CARD_ORDER = ["mta_sts", "tls_rpt", "bimi", "dnssec", "caa",
                     "nameservers", "dane", "ct"]
-    _p2_cards = {}  # key -> card
-    _p2_transforms = {}  # key -> transform, for a card built from a completed lookup
+    _p2_cards: Dict[str, Card] = {}
+    _p2_transforms: Dict[str, Any] = {}  # key -> transform, for a card built from a completed lookup
+    _dkim_timed_out = {"found_selectors": [], "tested_count": 0, "timed_out": True}
 
     # The budget belongs on as_completed, not on future.result. as_completed
     # only ever yields futures that are already done, so a timeout on result()
@@ -7021,17 +7786,12 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
                 raw_results[key] = raw
                 _p2_cards[key] = transform_fn(raw)
                 _p2_transforms[key] = transform_fn
-            except FuturesTimeoutError:
-                errors.append(f"{label}: timed out")
-                if key == "dkim":
-                    raw_results["dkim"] = {"found_selectors": [], "tested_count": 0, "timed_out": True}
-                _p2_cards[key] = _timeout_card(label)
             except Exception as e:
-                log.warning("%s check failed: %s", label, e, exc_info=True)
-                errors.append(f"{label}: check failed")
-                _p2_cards[key] = _error_card(label, e)
+                if key == "dkim" and isinstance(e, FuturesTimeoutError):
+                    raw_results["dkim"] = dict(_dkim_timed_out)
+                _p2_cards[key] = _failure_card(label, label, e)
             if key == "dkim":
-                _start_map()
+                sender_map_run.start(raw_results.get("dkim"))
             _notify(label)
     except FuturesTimeoutError:
         # The batch budget expired. Everything still unfinished gets the same
@@ -7043,10 +7803,9 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
         for future, (key, transform_fn, label) in _p2_futures.items():
             if key not in _p2_cards:
                 future.cancel()
-                errors.append(f"{label}: timed out")
                 if key == "dkim":
-                    raw_results["dkim"] = {"found_selectors": [], "tested_count": 0, "timed_out": True}
-                _p2_cards[key] = _timeout_card(label)
+                    raw_results["dkim"] = dict(_dkim_timed_out)
+                _p2_cards[key] = _failure_card(label, label, FuturesTimeoutError())
                 _notify(label)
 
     # The CT check runs beside the CAA check, so it cannot read CAA's answer
@@ -7065,19 +7824,9 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
     # from the map. A map that does not finish leaves the vendor panel not
     # assessed: no vendors listed, no missing records claimed. A DKIM check
     # that never finished (the batch budget ran out) starts the map here.
-    _zone_dropping = (raw_results.get("dkim") or {}).get("stopped_reason") == "queries_dropped"
-    _start_map()
-    if _map_run:
-        try:
-            # map_senders keeps its own budget; this ceiling only guards a
-            # map that fails to give up.
-            sender_map = _map_run["future"].result(timeout=max(
-                0.0, _map_run["started"] + _map_run["budget"] + 2 - time.monotonic()))
-        except FuturesTimeoutError:
-            _map_run["future"].cancel()
-            log.warning("Sender map for %s exceeded its %gs budget", domain, _map_run["budget"])
-        except Exception:
-            log.debug("Sender map failed", exc_info=True)
+    _zone_dropping = _dkim_queries_dropped(raw_results.get("dkim"))
+    sender_map_run.start(raw_results.get("dkim"))
+    sender_map = sender_map_run.result()
     if _map_in_scope:
         # The step is counted in total_checks, so a skipped map (dropping
         # zone, no time left) still completes it.
@@ -7105,81 +7854,29 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
     # Informational: the card goes in draft_standards, never in checks, so
     # the tallies, Protocol Coverage, the plan, the executive summary and the
     # biggest risk callout cannot see it.
-    draft_standards = []
+    draft_standards: List[Card] = []
     if (scope or "complete") in APRF_SCOPES:
-        _aprf_bare = {"lookup_failed": True,
-                      "lookup_target": f"_aprf._domainkey.{domain.lower().rstrip('.')}"}
-        _aprf_budget: float = CHECK_TIMEOUT
-        if deadline is not None:
-            _aprf_budget = min(_aprf_budget, deadline - time.monotonic())
-        if _aprf_budget <= 0:
-            raw_aprf = _aprf_bare
-        else:
-            try:
-                raw_aprf = _run_with_timeout(
-                    _raw_check_aprf, domain, raw_results.get("dkim"),
-                    tree_walk_result, timeout=_aprf_budget,
-                )
-            except Exception as e:
-                log.info("APRF check did not complete for %s: %s", domain, e)
-                raw_aprf = _aprf_bare
-        draft_standards.append(transform_aprf(
-            raw_aprf, domain,
-            non_mail=_sends_no_mail(raw_results.get("mx"), raw_results.get("spf"))))
+        draft_standards.append(_aprf_card(
+            domain, raw_results.get("dkim"), tree_walk_result, deadline,
+            non_mail=sends_no_mail))
 
-    # --- Detect Defensive DNS pattern (moved early -- roadmap needs it) ---
+    # --- Defensive DNS pattern: a domain that declares it handles no mail ---
     defensive_signals, is_defensive = _detect_defensive_dns(raw_results)
 
-    # --- Override email-specific cards for defensive DNS domains ---
-    # Defensive domains intentionally do not send/receive email. Email-specific
-    # checks should not show as failures or warnings.
     if is_defensive:
-        # Per direction, like the cards themselves: a defensive domain with
-        # null SPF and a working MX still receives mail, so its inbound
-        # cards keep their own verdicts.
-        _defensive_override = set()
-        if _receives_no_mail(raw_results.get("mx"), raw_results.get("spf")):
-            _defensive_override |= {"MTA-STS", "TLS-RPT", "DANE"}
-        if _sends_no_mail(raw_results.get("mx"), raw_results.get("spf")):
-            _defensive_override |= {"BIMI", "DKIM"}
-        for check in checks:
-            if check.get("name") in _defensive_override and check.get("status") not in ("pass", "absent"):
-                # DKIM is essential, so its waiver stays a pass. The optional
-                # protocols are absent, the same as their own non-mail cards.
-                check["status"] = "pass" if check["name"] == "DKIM" else "absent"
-                check["pill_label"] = PILL_NOT_APPLICABLE
-                check["verdict"] = "Not applicable (non-mail domain)"
-                check["fix"] = None
-                check["fix_records"] = None
-
-    # An absent card says nothing is wrong, so its rows cannot carry the
-    # warning icon: "No DNSKEY records found" is the card's own fact, not a
-    # second finding. Error rows stay, since they report something broken.
-    for check in checks:
-        if check.get("status") == "absent":
-            for detail in check.get("details") or []:
-                if detail.get("type") == "warning":
-                    detail["type"] = "info"
-
-    # --- Re-transform DMARC card now that is_defensive is known ---
+        _waive_mail_cards_on_defensive_domain(
+            checks, receives_no_mail=receives_no_mail, sends_no_mail=sends_no_mail)
+    _soften_warnings_on_absent_cards(checks)
     if is_defensive:
-        raw_dmarc = raw_results.get("dmarc")
-        if raw_dmarc:
-            for i, card in enumerate(checks):
-                if card.get("name") == "DMARC":
-                    # The card names the signals actually present: null SPF
-                    # with a working MX is a domain that still receives mail.
-                    checks[i] = transform_dmarc({**raw_dmarc, "no_mail_signals": list(defensive_signals)},
-                                                tree_walk=tree_walk_result, is_no_mail=True,
-                                                scope=scope)
-                    break
+        _regrade_dmarc_card_as_no_mail(
+            checks, raw_results.get("dmarc"), defensive_signals, tree_walk_result, scope)
 
     # --- DMARC Evaluation Summary (post-processor, zero DNS queries) ---
     dmarc_eval = None
     if raw_results.get("dmarc"):
         try:
             from spf_execution_engine import build_dmarc_evaluation
-            _dkim_card = next((c for c in checks if c.get("name") == "DKIM"), {})
+            _dkim_card = _find_card(checks, "DKIM") or {}
             dmarc_eval = build_dmarc_evaluation(
                 raw_results.get("dmarc", {}),
                 raw_results.get("spf", {}),
@@ -7195,194 +7892,8 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             log.debug("DMARC evaluation failed", exc_info=True)
 
     # --- DMARC Alignment Cross-Check ---
-    # Flag misconfigurations where DMARC alignment settings conflict with
-    # actual SPF/DKIM deployment. Requires all three checks to have run.
-    _xc_dmarc: Any = raw_results.get("dmarc")
-    _xc_inherited = (
-        _xc_dmarc
-        and not _xc_dmarc.get("record")
-        and tree_walk_result
-        and tree_walk_result.get("policy_source")
-        and tree_walk_result.get("is_subdomain")
-    )
-    _xc_can_crosscheck = (
-        _xc_dmarc
-        and (_xc_dmarc.get("record") or _xc_inherited)
-        and "spf" in raw_results
-        and "dkim" in raw_results
-        # Every branch below reads "no SPF record" off an empty record field.
-        # When the SPF lookup did not complete that is unknown, not absent,
-        # and the cross-check would state it as a finding on the DMARC card.
-        and raw_results["spf"].get("status") != "unavailable"
-        and _should_include("dmarc", scope_set)
-    )
-
-    if _xc_can_crosscheck:
-        _xc_spf = raw_results["spf"]
-        _xc_dkim = raw_results["dkim"]
-
-        if _xc_inherited:
-            _xc_policy = (tree_walk_result.get("effective_policy") or "").lower()
-            # Alignment tags are NOT inherited per spec; defaults apply (relaxed)
-            _xc_adkim = "r"
-            _xc_aspf = "r"
-        else:
-            _xc_policy = (_xc_dmarc.get("policy") or "").lower()
-            _xc_adkim = (_xc_dmarc.get("adkim") or "r").lower()
-            _xc_aspf = (_xc_dmarc.get("aspf") or "r").lower()
-
-        _xc_has_spf = bool(_xc_spf.get("record"))
-        # DKIM is three-state here, not a boolean, and this was the fourth
-        # place reading it as one. A selector publishing an empty p= is a
-        # retired key (RFC 6376 3.6.1), so revoked-only is not "has DKIM";
-        # google.com's five retired selectors made this True. And probing that
-        # finds nothing establishes only that the guessed names did not
-        # resolve, so unconfirmed is not "no DKIM"; proton.me publishes three
-        # live keys behind a CNAME and made this False. Both readings put a
-        # claim on the DMARC card that the DKIM card two sections above
-        # refuses to make.
-        from result_transformer import _split_dkim_selectors
-        _xc_live_dkim, _xc_revoked_dkim = _split_dkim_selectors(
-            _xc_dkim.get("found_selectors") or []
-        )
-        # A live key the DKIM card fails as unusable (it does not decode, it
-        # is under 1024 bits, receivers ignore the record) is no DKIM path.
-        from result_transformer import _usable_dkim_selectors
-        _xc_has_dkim = bool(_usable_dkim_selectors(_xc_dkim.get("found_selectors") or []))
-        # True only when this audit actually settled the question. Probing
-        # cannot prove absence, so "no DKIM" is only assertable when the
-        # operator named a selector and it did not resolve, or when every
-        # key found is one no receiver can use.
-        _xc_dkim_confirmed_absent = (bool(_xc_dkim.get("selector_not_found"))
-                                     or (bool(_xc_live_dkim) and not _xc_has_dkim))
-        _xc_dkim_unconfirmed = not _xc_has_dkim and not _xc_dkim_confirmed_absent
-        _xc_enforcing = _xc_policy in ("quarantine", "reject")
-
-        # Skip for non-mail / defensive DNS (null SPF + no DKIM = intentional)
-        # DMARC alignment is about outbound mail, so this follows the
-        # sending direction: a null MX beside an ordinary SPF record still
-        # sends.
-        _xc_spf_rec = (_xc_spf.get("record") or "").strip().lower()
-        _xc_is_defensive = (
-            (_publishes_null_mx(raw_results.get("mx")) and not _has_sending_spf(_xc_spf))
-            or (_xc_spf_rec == "v=spf1 -all" and not _xc_has_dkim)
-        )
-
-        if not _xc_is_defensive:
-            _XC_RANK = {"pass": 0, "warn": 1, "fail": 2}
-            _xc_details = []
-            _xc_downgrade = None
-
-            # 1. Enforcement with neither auth method -- all mail will fail DMARC
-            if (_xc_enforcing and not _xc_has_spf
-                    and _xc_dkim_confirmed_absent):
-                _xc_details.append({
-                    "type": "error",
-                    "text": (
-                        f"DMARC policy is {_xc_policy} but neither SPF nor DKIM is configured. "
-                        f"All legitimate email will fail DMARC and be "
-                        f"{'rejected' if _xc_policy == 'reject' else 'sent to spam'}"
-                    ),
-                })
-                _xc_downgrade = "fail"
-            else:
-                # 2. Strict DKIM alignment but no DKIM keys detected
-                if _xc_adkim == "s" and _xc_dkim_confirmed_absent:
-                    _xc_details.append({
-                        "type": "warning",
-                        "text": (
-                            "Strict DKIM alignment (adkim=s) is set but "
-                            + ("the DKIM key found is one receivers cannot use"
-                               if _xc_live_dkim else
-                               "the selector you supplied publishes no key")
-                            + ". DMARC can only pass via SPF "
-                            "alignment. If mail forwarding breaks SPF, messages will fail DMARC"
-                        ),
-                    })
-                    if not _xc_downgrade:
-                        _xc_downgrade = "warn"
-                elif _xc_adkim == "s" and _xc_dkim_unconfirmed:
-                    # The alignment question cannot be answered without knowing
-                    # whether the domain signs. Say that, rather than asserting
-                    # the absence the DKIM card explicitly refuses to assert.
-                    _xc_details.append({
-                        "type": "info",
-                        "text": (
-                            "Strict DKIM alignment (adkim=s) is set. This audit could not "
-                            "confirm a DKIM key by probing, so it cannot say whether DKIM "
-                            "alignment is available. Re-run the audit at dns-audit.com with "
-                            "the selector entered to settle it"
-                        ),
-                    })
-
-                # 3. Strict SPF alignment but no SPF record
-                if _xc_aspf == "s" and not _xc_has_spf:
-                    _xc_details.append({
-                        "type": "warning",
-                        "text": (
-                            "Strict SPF alignment (aspf=s) is set but no SPF record found. "
-                            "DMARC can only pass via DKIM alignment"
-                        ),
-                    })
-                    if not _xc_downgrade:
-                        _xc_downgrade = "warn"
-
-                # 4. Enforcement with single auth method
-                #    (skip if strict alignment already flagged the missing method above)
-                if (_xc_enforcing and _xc_has_spf and _xc_dkim_confirmed_absent
-                        and _xc_adkim != "s"):
-                    _xc_details.append({
-                        "type": "info",
-                        # Tagged so the reject note can replace it (result_transformer
-                        # attach_reject_dkim_note); kept at p=quarantine.
-                        "xc": "spf_only_path",
-                        "text": (
-                            "DMARC enforcement relies solely on SPF ("
-                            + ("no usable DKIM key" if _xc_live_dkim else "no DKIM detected")
-                            + "). "
-                            "Adding DKIM provides a second authentication path that survives mail forwarding"
-                        ),
-                    })
-                elif (_xc_enforcing and _xc_has_spf and _xc_dkim_unconfirmed
-                        and _xc_adkim != "s"):
-                    # Not "relies solely on SPF": that asserts there is no DKIM,
-                    # which probing cannot establish. The useful half of the
-                    # advice survives without the claim, because SPF breaking on
-                    # forwarding is true whether or not a second path exists.
-                    _xc_details.append({
-                        "type": "info",
-                        "xc": "spf_only_path",
-                        "text": (
-                            "DMARC enforcement has a working SPF path. This audit could not "
-                            "confirm a DKIM key by probing, so it cannot say whether a second "
-                            "path exists. DKIM is the one that survives mail forwarding"
-                        ),
-                    })
-                elif _xc_enforcing and _xc_has_dkim and not _xc_has_spf and _xc_aspf != "s":
-                    _xc_details.append({
-                        "type": "warning",
-                        "text": (
-                            "DMARC enforcement relies solely on DKIM (no SPF record). "
-                            "Adding SPF provides defense-in-depth and is expected by receivers"
-                        ),
-                    })
-                    if not _xc_downgrade:
-                        _xc_downgrade = "warn"
-
-            # Inject cross-check results into the DMARC card
-            if _xc_details:
-                for card in checks:
-                    if card.get("name") == "DMARC":
-                        card["details"].extend(_xc_details)
-                        if _xc_downgrade:
-                            cur = _XC_RANK.get(card.get("status", "pass"), 0)
-                            new = _XC_RANK.get(_xc_downgrade, 0)
-                            if new > cur:
-                                card["status"] = _xc_downgrade
-                                # No longer a pass, so no longer graded
-                                # for the scope's question.
-                                card["graded_for_scope"] = None
-                        break
+    if _should_include("dmarc", scope_set):
+        _crosscheck_dmarc_alignment(checks, raw_results, tree_walk_result)
 
     # --- Vendor list for frontend ---
     # "assessed" when the sender map finished, "unavailable" when it ran out
@@ -7401,220 +7912,8 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
     # --- Provider Intelligence (Prompt 19) ---
     provider_intelligence = _build_provider_intelligence(raw_results, checks)
 
-    # --- Enrich SPF fix text with vendor-specific includes ---
-    # Skipped when the SPF lookup did not complete: _build_suggested_spf
-    # treats an empty current record as "no SPF published" and offers a
-    # from-scratch record, which would be a lossy replacement for whatever
-    # the domain actually publishes.
-    if vendors and raw_results.get("spf", {}).get("status") != "unavailable":
-        raw_spf = raw_results.get("spf", {})
-        current_spf = raw_spf.get("record", "") or ""
-        # A vendor counts as present when its include appears anywhere in
-        # the resolved tree, not only in the top-level record. A substring
-        # test on the top level missed vendors covered inside an include or
-        # a redirect target and suggested adding them a second time.
-        tree_names = _spf_tree_names(current_spf, raw_spf.get("spf_recursive"))
-        _spf_open = bool(raw_spf.get("open_terms")
-                         or (raw_spf.get("all_mechanism") or "").lower() in ("+all", "all"))
-        missing_includes = []
-        matched_vendors = []
-        receiving_only_vendors: List[str] = []
-        receiving_only_includes: List[str] = []
-        signing_only_vendors: List[str] = []
-        signing_only_includes: List[str] = []
-        for v in vendors:
-            # A reporting service (found only as a DMARC or TLS-RPT report
-            # address) receives reports, and a verification token alone is an
-            # account with nothing set up to send: neither sends as the domain.
-            # A bounce or tracking CNAME alone puts the sending on a subdomain.
-            if not _needs_apex_spf_include(v):
-                continue
-            if _seen_only_below(v, domain):
-                continue
-            # The map already found the vendor in this record: an include,
-            # a range it owns inside a flattened record, or a pass for one
-            # of its addresses. allbirds.com publishes EasyDMARC's flattened
-            # record and was told to check four services with EasyDMARC.
-            # An open record (+all, or a term that passes every address)
-            # passes every vendor, which says nothing about whether the
-            # record names it: the closing record would drop it (#449).
-            if _spf_signal_at(v, domain) and not _spf_open:
-                continue
-            spf_inc = spf_include(v["name"])
-            if spf_inc and not _vendor_in_spf_tree(v["name"], spf_inc, tree_names):
-                # An MX only vendor is in use for receiving. Nothing shows it
-                # sends as the domain, so its include is a conditional note,
-                # not a record to add (issue 270).
-                if _receiving_only(v):
-                    receiving_only_vendors.append(v["name"])
-                    receiving_only_includes.append(spf_inc)
-                    continue
-                if _signs_only(v, domain):
-                    signing_only_vendors.append(v["name"])
-                    signing_only_includes.append(spf_inc)
-                    continue
-                missing_includes.append(spf_inc)
-                matched_vendors.append(v["name"])
-        managed_by = _spf_managed_by(current_spf) if missing_includes else None
-        # What the SPF card says about vendors seen only on the receiving
-        # side. A hosted SPF service can authorize them without naming them,
-        # so a record that uses one gets no note.
-        receiving_note = ""
-        if receiving_only_vendors and not (managed_by or _spf_managed_by(current_spf)):
-            _one = len(receiving_only_vendors) == 1
-            receiving_note = (
-                f"<strong>Receiving mail at:</strong> {_e(', '.join(receiving_only_vendors))}. "
-                f"If {'this service' if _one else 'any of these services'} also sends your mail, "
-                f"{'its include' if _one else 'their includes'} ({_e(' '.join(receiving_only_includes))}) "
-                f"{'belongs' if _one else 'belong'} in your SPF record."
-            )
-        # Vendors seen only by a DKIM key: they sign as the domain, but
-        # nothing shows they put the domain in the envelope sender.
-        if signing_only_vendors and not (managed_by or _spf_managed_by(current_spf)):
-            _one = len(signing_only_vendors) == 1
-            signing_note = (
-                f"<strong>Signing your mail:</strong> {_e(', '.join(signing_only_vendors))}. "
-                f"A DKIM key shows {'this service signs' if _one else 'these services sign'} "
-                f"as your domain, not that {'it sends' if _one else 'they send'} with your domain "
-                f"as the envelope sender, the address SPF checks. "
-                + (f"If it does, its include ({_e(signing_only_includes[0])}) belongs in your SPF record."
-                   if _one else
-                   f"Any that does needs its include in your SPF record: "
-                   f"{_e(' '.join(signing_only_includes))}.")
-            )
-            receiving_note = (receiving_note + "<br><br>" + signing_note
-                              if receiving_note else signing_note)
-        if managed_by:
-            for check in checks:
-                if check.get("name") != "SPF":
-                    continue
-                vendor_list = ", ".join(matched_vendors)
-                where = ("the service that operates it" if managed_by == "a macro include"
-                         else _e(managed_by))
-                vendor_hint = (
-                    f"<strong>Detected services:</strong> {_e(vendor_list)}<br><br>"
-                    f"This SPF record uses {_e(managed_by)}, which can authorize "
-                    f"{_e(vendor_list)} without naming {'it' if len(matched_vendors) == 1 else 'them'} "
-                    f"here. Check that {_e(vendor_list)} {'is' if len(matched_vendors) == 1 else 'are'} "
-                    f"enabled with {where} rather than adding includes to this record."
-                )
-                check["fix"] = vendor_hint + ("<br><br>" + check["fix"] if check.get("fix") else "")
-                break
-        elif missing_includes:
-            for check in checks:
-                if check.get("name") != "SPF":
-                    continue
-                vendor_list = ", ".join(matched_vendors)
-                vendor_hint = f"<strong>Detected services:</strong> {_e(vendor_list)}"
+    _add_vendor_hints_to_spf_card(checks, raw_results.get("spf", {}), vendors, domain, deadline)
 
-                # RFC 7208 section 4.6.4: past 10 lookups every message fails
-                # SPF with a PermError. Count what the record would cost with
-                # the new includes and never suggest one past the limit.
-                projected = raw_spf.get("lookup_count") or 0
-                count_unknown = bool(raw_spf.get("spf_indeterminate"))
-                for inc in missing_includes:
-                    if _time_up():
-                        count_unknown = True
-                        break
-                    # count_spf_lookups walks a whole tree synchronously, so
-                    # it runs inside the audit's remaining budget; a timeout
-                    # makes the count unknown and suppresses the suggestion.
-                    budget: float = CHECK_TIMEOUT
-                    if deadline is not None:
-                        budget = min(budget, max(deadline - time.monotonic(), 0.1))
-                    try:
-                        cost, inc_unknown = _run_with_timeout(
-                            _spf_include_cost, inc, timeout=budget)
-                    except Exception:
-                        log.debug("Could not count lookups for %s", inc, exc_info=True)
-                        count_unknown = True
-                        break
-                    projected += cost
-                    count_unknown = count_unknown or inc_unknown
-
-                if projected > SPF_LOOKUP_LIMIT:
-                    vendor_hint += (
-                        f"<br><br>{_e(vendor_list)} "
-                        f"{'is' if len(matched_vendors) == 1 else 'are'} not authorized "
-                        f"in this SPF record, and the record has no lookup budget left. "
-                        f"Adding {_e(' '.join(missing_includes))} would take it to "
-                        f"{projected} DNS lookups, past the limit of 10 (RFC 7208 section "
-                        f"4.6.4). Receivers would return PermError, and some or all of your mail would fail SPF, "
-                        f"depending on the order of the record. Free up lookups before adding it. " + ARTICLE_SPF_LOOKUPS
-                    )
-                elif not count_unknown:
-                    # The plan's closing record for +all keeps these (#449).
-                    check["detected_includes"] = list(missing_includes)
-                    check["detected_senders"] = list(matched_vendors)
-                    # Build suggested record from the operator's own terms, so
-                    # ip4, a, mx and exists survive alongside the new includes.
-                    #
-                    # Not from a record that is itself broken or open (#341):
-                    # two records or an unreadable one leave current_spf
-                    # empty, and the suggestion dropped every published term;
-                    # +all and syntax errors were carried into the suggestion.
-                    # The plan's row fixes that record first.
-                    _unsafe_base = bool(
-                        raw_spf.get("multiple_records") or raw_spf.get("malformed_record")
-                        or raw_spf.get("repaired_record") or raw_spf.get("syntax_errors")
-                        or raw_spf.get("open_terms")
-                        or raw_spf.get("all_mechanism") == "+all"
-                        or any(i.get("severity") == "error"
-                               for i in raw_spf.get("issues") or []))
-                    # The vendor's include is there with a ?, ~ or - qualifier.
-                    # A second copy after it never takes effect: the first
-                    # matching mechanism decides (RFC 7208 section 4.6.2).
-                    _qualified = [t for t in _spf_terms(current_spf)
-                                  if t[:1] in "?~-" and t[1:].lower() in
-                                  {m.lower() for m in missing_includes}]
-                    suggested = None if (_unsafe_base or _qualified) else _build_suggested_spf(
-                        current_spf,
-                        missing_includes,
-                        raw_spf.get("all_mechanism"),
-                    )
-                    if _qualified and not _unsafe_base:
-                        vendor_hint += (
-                            f"<br><br>The record lists {_e(' '.join(_qualified))}, which does "
-                            f"not authorize that service: only an include with no qualifier "
-                            f"(or +) gives its servers an SPF pass. Remove the "
-                            f"{_e(_qualified[0][:1])} in front of it."
-                        )
-                    redirect_target = next(
-                        (t.split("=", 1)[1] for t in _spf_terms(current_spf)
-                         if t.lower().startswith("redirect=")),
-                        None,
-                    )
-                    if suggested:
-                        check["suggested_record"] = suggested
-                        vendor_hint += (
-                            f"<br><br><strong>Suggested SPF record:</strong><br>"
-                            f"<code>{_e(suggested)}</code>"
-                        )
-                    elif redirect_target:
-                        vendor_hint += (
-                            f"<br><br>This record hands SPF evaluation to "
-                            f"<strong>{_e(redirect_target)}</strong> with redirect=, so "
-                            f"add {_e(' '.join(missing_includes))} to the record published "
-                            f"there rather than to this one."
-                        )
-                if receiving_note:
-                    vendor_hint += "<br><br>" + receiving_note
-                if check.get("fix"):
-                    check["fix"] = vendor_hint + "<br><br>" + check["fix"]
-                else:
-                    check["fix"] = vendor_hint
-                break
-        elif receiving_note:
-            for check in checks:
-                if check.get("name") != "SPF":
-                    continue
-                check["fix"] = receiving_note + ("<br><br>" + check["fix"] if check.get("fix") else "")
-                break
-
-    raw_mx = raw_results.get("mx", {})
-    # MX records this audit read. An unread MX (mx_unread) is False here: the
-    # anomalies and the plan rows below need MX hosts that were seen.
-    has_mx = bool(raw_mx.get("records")) or bool(raw_mx.get("mx_details"))
     # The banner flag (is_defensive) counts signals; this is the narrower
     # fact the texts need. A null MX speaks for receiving only (RFC 7505), so
     # a null MX domain with a sending SPF record still sends mail.
@@ -7623,143 +7922,43 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
 
     # --- Anomaly Detection ("What's Unusual") ---
     try:
-        anomalies = detect_anomalies(raw_results, has_mx, no_mail_domain, tree_walk=tree_walk_result)
+        anomalies = detect_anomalies(raw_results, mx_seen, no_mail_domain, tree_walk=tree_walk_result)
     except Exception:
         log.debug("Anomaly detection failed", exc_info=True)
         anomalies = []
 
     # --- Authentication Resilience Analysis ---
     try:
-        resilience_result = _build_resilience_analysis(raw_results, checks, has_mx or mx_unread,
+        resilience_result = _build_resilience_analysis(raw_results, checks, has_mx,
                                                        no_mail_domain, tree_walk=tree_walk_result)
     except Exception:
         log.debug("Resilience analysis failed", exc_info=True)
         resilience_result = None
 
-    # --- Ensure every check has pill_label ---
-    _DEFAULT_PILLS: Dict[Any, str] = {"pass": PILL_PASS, "warn": PILL_WARN, "fail": PILL_FAIL,
-                      "absent": PILL_ABSENT, "unavailable": "Not checked"}
-    for check in checks:
-        if not check.get("pill_label"):
-            check["pill_label"] = _DEFAULT_PILLS.get(check.get("status"), check.get("status", ""))
-
-    # --- Advisories ---
-    advisories = []
-
-    # www subdomain advisory
-    labels = domain.split(".")
-    if labels[0] == "www" and len(labels) > 2:
-        root_domain = ".".join(labels[1:])
-        advisories.append({
-            "type": "info",
-            "title": "Auditing www subdomain",
-            "message": (
-                f"You are auditing the www subdomain. "
-                f"To audit the root domain, use {root_domain}."
-            ),
-        })
-
-    # Partial results warning (some checks timed out or errored)
-    if errors:
-        advisories.append({
-            "type": "warning",
-            "title": "Incomplete results",
-            "message": (
-                "Some DNS queries timed out or failed. Results may be incomplete. "
-                "Try again in a few minutes."
-            ),
-        })
+    _fill_default_pills(checks)
+    advisories = _build_advisories(domain, errors)
 
     # --- Subdomain Discovery & Audit ---
-    subdomain_raw = None
-    if needs_dmarc and not raw_results.get("dmarc", {}).get("is_subdomain") and not _time_up():
-        try:
-            subdomain_raw = _run_with_timeout(_audit_subdomains, domain, timeout=CHECK_TIMEOUT)
-        except Exception as e:
-            log.warning("Subdomain audit failed: %s", e, exc_info=True)
-
-    # Build the subdomain audit section from raw probes + DMARC policy context
     subdomain_audit = None
-    if subdomain_raw:
-        dmarc_raw = raw_results.get("dmarc", {})
-        subdomain_audit = build_subdomain_audit(
-            subdomain_raw,
-            policy=dmarc_raw.get("policy"),
-            sp=dmarc_raw.get("sp"),
-            np=dmarc_raw.get("np"),
-            has_record=bool(dmarc_raw.get("record")),
-        )
+    if needs_dmarc and not raw_results.get("dmarc", {}).get("is_subdomain") and not _time_up():
+        subdomain_audit = _audit_subdomain_section(domain, raw_results.get("dmarc", {}))
 
     # --- Snapshot storage & change detection ---
-    # Whether anything was stored for this domain before this audit: the
-    # snapshot written below would otherwise make every audit look like a
-    # later one, and the page's "now tracked" line would never show.
-    try:
-        _first_tracked_audit = not get_all_history(domain, limit_per_type=1)
-    except Exception:
-        _first_tracked_audit = False
-
-    # Store current records for future change tracking
-    try:
-        store_audit_snapshots(domain, raw_results)
-        purge_old_snapshots()
-    except Exception as e:
-        log.debug("Snapshot storage failed: %s", e)
-
-    # Retrieve history for change detection
-    record_history = {}
-    try:
-        record_history = get_all_history(domain)
-    except Exception as e:
-        log.debug("History retrieval failed: %s", e)
-
-    # Build change detection from history + current raw results
-    change_detection = build_change_detection(raw_results, record_history)
-    if _first_tracked_audit:
-        change_detection = {"status": "first_audit", "changes": []}
-
-    # Build consistency findings (Part 4)
+    change_detection = _track_record_changes(domain, raw_results)
     consistency = build_consistency_findings(raw_results, checks)
 
-    # A deadline that ran out skips whole phases rather than raising, so a
-    # scoped-in check can reach here having never run at all -- not timed
-    # out, just never attempted. That is still "did not complete", the same
-    # state a single check's own timeout produces, so it gets the same card
-    # rather than silently missing from the result.
     if _time_up():
-        _present = {c.get("name") for c in checks}
-        _stub_subjects = [
-            ("dmarc", "DMARC", "DMARC record"),
-            ("mx", "MX Records", "MX records"),
-            ("spf", "SPF", "SPF record"),
-            ("dkim", "DKIM", "DKIM public key"),
-            ("mta_sts", "MTA-STS", "MTA-STS policy record"),
-            ("tls_rpt", "TLS-RPT", "TLS-RPT record"),
-            ("bimi", "BIMI", "BIMI record"),
-            ("dnssec", "DNSSEC", "DNSSEC records"),
-            ("caa", "CAA", "CAA records"),
-            ("nameservers", "Nameservers", "nameserver records"),
-            ("dane", "DANE", "MX records, which DANE is keyed on"),
-            ("ct", "Certificate Transparency", "certificate transparency logs"),
-        ]
-        for check_key, display_name, subject in _stub_subjects:
-            if _should_include(check_key, scope_set) and display_name not in _present:
-                checks.append(_lookup_unavailable_card(
-                    display_name, {"domain": domain}, subject,
-                ))
+        _add_cards_for_checks_never_run(checks, domain, scope_set)
 
     # Doc 67: every card says what its protocol is before it says what is
     # wrong with it. Stamped here, on the finished list, so the stub cards a
     # deadline produced above get the line too.
     attach_what_this_is(checks)
-    attach_reject_dkim_note(
-        checks, raw_results.get("dkim"),
-        non_mail=_sends_no_mail(raw_results.get("mx"), raw_results.get("spf")),
-    )
+    attach_reject_dkim_note(checks, raw_results.get("dkim"), non_mail=sends_no_mail)
 
     # --- Assemble final response ---
     elapsed = (datetime.now(timezone.utc) - start_time).total_seconds()
-    _roadmap = build_security_roadmap(checks, is_no_mail=is_defensive, has_mx=has_mx,
+    _roadmap = build_security_roadmap(checks, is_no_mail=is_defensive, has_mx=mx_seen,
                                       domain=domain, scope=scope, vendors=vendors)
 
     return {

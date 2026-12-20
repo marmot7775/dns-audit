@@ -2,7 +2,7 @@
 
 One root cause, two opposite failures, one on each DKIM lookup path.
 
-Manual selector (audit_engine._run_dkim_direct) joined every record at the
+Manual selector (audit_engine._lookup_dkim_selector) joined every record at the
 name into a single string:
 
     txt = "".join(s.decode() if isinstance(s, bytes) else s
