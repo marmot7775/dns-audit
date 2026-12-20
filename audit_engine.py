@@ -6017,6 +6017,33 @@ def _positive_non_mail_signal(raw_mx: Optional[Dict], raw_spf: Optional[Dict]) -
     return _publishes_null_mx(raw_mx) or _publishes_null_spf(raw_spf)
 
 
+def _detect_defensive_dns(raw_results: Dict[str, Any]) -> Tuple[List[str], bool]:
+    """Return the domain's defensive-DNS signals and their combined verdict.
+
+    A null MX or null SPF is required, alongside at least one other signal.
+    DMARC reject counts only when it is the domain's own policy.
+    """
+    if not all(key in raw_results for key in ("dmarc", "mx", "spf")):
+        return [], False
+
+    raw_mx = raw_results["mx"]
+    raw_spf = raw_results["spf"]
+    raw_dmarc = raw_results["dmarc"]
+    signals: List[str] = []
+
+    if bool(raw_mx.get("has_null_mx")):
+        signals.append("null_mx")
+    if (raw_spf.get("record") or "").strip().lower() == "v=spf1 -all":
+        signals.append("null_spf")
+    if (raw_dmarc.get("policy") or "").lower() == "reject":
+        signals.append("dmarc_reject")
+
+    is_defensive = (
+        _positive_non_mail_signal(raw_mx, raw_spf) and len(signals) >= 2
+    )
+    return signals, is_defensive
+
+
 # Null SPF and null MX each speak for one direction of mail. RFC 7208 SPF
 # describes who may send as the domain, so "v=spf1 -all" says the domain
 # sends nothing and is silent about receiving. RFC 7505 null MX says the
@@ -7101,42 +7128,7 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             non_mail=_sends_no_mail(raw_results.get("mx"), raw_results.get("spf"))))
 
     # --- Detect Defensive DNS pattern (moved early -- roadmap needs it) ---
-    defensive_signals = []
-    is_defensive = False  # Already declared at top, reassign here after data is ready
-    if "dmarc" in raw_results and "mx" in raw_results and "spf" in raw_results:
-        _raw_mx = raw_results["mx"]
-        _raw_spf = raw_results["spf"]
-        _raw_dmarc = raw_results["dmarc"]
-
-        _mx_records = _raw_mx.get("records", []) or []
-        # RFC 7505 null MX, reported as a boolean by mx_check.check_mx.
-        # Never infer "non-mail" from merely-absent MX: an ordinary
-        # send-only subdomain has no MX and still sends real mail.
-        _has_null_mx = bool(_raw_mx.get("has_null_mx"))
-
-        _spf_record = (_raw_spf.get("record") or "").strip().lower()
-        _has_null_spf = _spf_record == "v=spf1 -all"
-
-        # Only count DMARC reject from the domain's OWN record, not inherited.
-        # A domain that inherits reject from a parent is a normal subdomain,
-        # not a deliberately parked/defensive domain.
-        _dmarc_policy = (_raw_dmarc.get("policy") or "").lower()
-        _has_dmarc_reject = _dmarc_policy == "reject"
-
-        if _has_null_mx:
-            defensive_signals.append("null_mx")
-        if _has_null_spf:
-            defensive_signals.append("null_spf")
-        if _has_dmarc_reject:
-            defensive_signals.append("dmarc_reject")
-
-        # A positive declaration of non-mail intent (RFC 7505 null MX, or a
-        # null SPF record) is required. DMARC p=reject on its own is normal
-        # hygiene for a sending domain, not evidence that it never sends.
-        _has_positive_non_mail_signal = _positive_non_mail_signal(_raw_mx, _raw_spf)
-        is_defensive = (
-            _has_positive_non_mail_signal and len(defensive_signals) >= 2
-        )
+    defensive_signals, is_defensive = _detect_defensive_dns(raw_results)
 
     # --- Override email-specific cards for defensive DNS domains ---
     # Defensive domains intentionally do not send/receive email. Email-specific
