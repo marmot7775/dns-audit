@@ -2011,10 +2011,14 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
     _dmarc_broken_row = None
     # An invalid sp= or np= beside a valid rua: receivers treat the record as
     # p=none, and the only row was a low one with no record (#351).
-    if (dmarc.get("pill_label") == "Recovery" and dmarc.get("status") == "warn"
-            and dmarc.get("record") and domain):
+    # A subdomain inheriting the record gets the same row, aimed at the
+    # parent by the inherited block below (#463). Only sp applies to a name
+    # that exists, so np is left to the organizational audit.
+    _inh_sp = bool(dmarc.get("inherited_from") and dmarc.get("status") == "warn")
+    if ((dmarc.get("pill_label") == "Recovery" and dmarc.get("status") == "warn") or _inh_sp) \
+            and dmarc.get("record") and domain:
         _rec_tags = _parse_record_tags(dmarc["record"])
-        _bad = [t for t in ("sp", "np") if t in _rec_tags
+        _bad = [t for t in (("sp",) if _inh_sp else ("sp", "np")) if t in _rec_tags
                 and _rec_tags[t].lower() not in ("none", "quarantine", "reject")]
         if _bad and _rec_tags.get("p", "").lower() in ("none", "quarantine", "reject"):
             _names = " and ".join(f"{t}={_rec_tags[t]}" for t in _bad)
@@ -2759,8 +2763,16 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
         # change is made here, not at the parent (#354).
         _own_rows = [i for i in items if i.get("_kind") == "dmarc_multi"]
         _dmarc_rows = [i for i in items if i["protocol"] == "DMARC" and i not in _own_rows]
+        # A gap in the parent's record that grades this card amber keeps
+        # its row even under reject: missing reporting (#455), reports an
+        # outside destination has not authorized (#454).
+        _fault_rows = [i for i in _dmarc_rows
+                       if i["action"] == "Add aggregate reporting (rua=)"
+                       or i.get("_kind") == "dmarc_unauth"]
         if _dmarc_rows and dmarc.get("effective_policy") == "reject":
-            items = [i for i in items if i["protocol"] != "DMARC" or i in _own_rows]
+            items = [i for i in items if i["protocol"] != "DMARC" or i in _own_rows
+                     or i in _fault_rows]
+            _dmarc_rows = [i for i in _fault_rows if i.get("_kind") != "dmarc_unauth"]
             items.append({"priority": "low", "protocol": "DMARC",
                           "action": f"The policy is inherited from {_inh_from}, and changes are made there",
                           "plain_head": (f"Your policy comes from {_inh_from}, and it already asks "
@@ -2768,17 +2780,17 @@ def build_security_roadmap(checks: List[Dict], is_no_mail: bool = False,
                           "who": WHO_DNS_HOST,
                           "impact": "",
                           "what_note": f"This name already gets reject from the record at {_parent_host}."})
-        else:
-            for i in _dmarc_rows:
-                i["host"] = _parent_host
-                _inh_note = (f"This record is at {_inh_from}, the organizational domain, "
-                             f"so the change is made there. It applies to every subdomain "
-                             f"that inherits it.")
-                # A row's own note (the rua row's address) is kept after it.
-                i["host_note"] = (f"{_inh_note} {i['host_note']}" if i.get("host_note")
-                                  else _inh_note)
-                if not i.get("record"):
-                    i["what_note"] = i["host_note"]
+        # Rows about the parent's record are published at the parent.
+        for i in [r for r in _dmarc_rows if r.get("_kind") != "dmarc_unauth"]:
+            i["host"] = _parent_host
+            _inh_note = (f"This record is at {_inh_from}, the organizational domain, "
+                         f"so the change is made there. It applies to every subdomain "
+                         f"that inherits it.")
+            # A row's own note (the rua row's address) is kept after it.
+            i["host_note"] = (f"{_inh_note} {i['host_note']}" if i.get("host_note")
+                              else _inh_note)
+            if not i.get("record"):
+                i["what_note"] = i["host_note"]
 
     # An rua that names no mailbox is not carried into any proposed record:
     # "rua=mailto:" is invalid under the RFC 9989 ABNF and receives nothing.
@@ -4143,6 +4155,16 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
         if status == "pass" and inherited_policy in ("reject", "quarantine") and (
                 _parent.get("t") == "y" or _pct_below_100(_parent.get("pct"))):
             status = "warn"
+        # DMARC without a usable rua is amber at the organizational domain,
+        # and the record that applies here is the same one (#455).
+        _inherited_no_reports = (not is_no_mail and raw.get("inherited_record")
+                                 and not _rua_has_mailbox(_parent.get("rua")))
+        if status == "pass" and _inherited_no_reports and not _p_none_for_delivery:
+            status = "warn"
+        # Its reports go to a destination that has not authorized the
+        # parent's reports: amber, as at the parent (#454).
+        if status == "pass" and aggregate_dropped:
+            status = "warn"
         if inherited_policy in ("reject", "quarantine") and _parent.get("t") == "y":
             verdict = (f"Inherited: {inherited_policy} with t=y (from {inherited_source}, "
                        + ("RFC 9989 receivers quarantine instead)" if inherited_policy == "reject"
@@ -4476,6 +4498,26 @@ def transform_dmarc(raw: Dict, tree_walk: Optional[Dict] = None, is_no_mail: boo
 
         if tw.get("org_domain"):
             details.append({"type": "info", "text": f"Organizational domain: {tw['org_domain']}"})
+
+        _inh_rua = _inherited_record_tags(raw.get("inherited_record")).get("rua")
+        _inh_dests = [d for d in raw.get("report_destinations") or [] if d.get("type") == "rua"]
+        _unauth_reports = [
+            {"address": d["address"], "domain": d["domain"],
+             "auth_host": f"{inherited_source}._report._dmarc.{d['domain']}"}
+            for d in raw.get("report_destinations") or []
+            if d.get("authorized") is False
+        ]
+        if is_no_mail:
+            pass
+        elif not _rua_has_mailbox(_inh_rua):
+            details.append({"type": "warning",
+                            "text": f"No usable aggregate reporting (rua) in the record at {inherited_source}"})
+        elif any(d.get("authorized") is False for d in _inh_dests):
+            _bad = [d for d in _inh_dests if d.get("authorized") is False]
+            details.append({"type": "warning",
+                            "text": (f"Aggregate reporting (rua): {len(_bad)} destination"
+                                     f"{'s' if len(_bad) != 1 else ''} not authorized for "
+                                     f"{inherited_source} (reports silently dropped)")})
 
     elif record:
         if raw.get("policy_recovery_applied"):
@@ -5206,10 +5248,10 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
     vectors.append(v3)
 
     # ── Vector 4: Reporting Intelligence Leakage ────────────
-    if raw.get("rua_usable") is False:
+    if raw.get("rua_usable") is False or (rua and not _rua_has_mailbox(rua)):
         # rua with no mailbox in it ("rua=mailto:") is no reporting (#361).
         rua = None
-    report_dests = raw.get("report_destinations", [])
+    report_dests = raw.get("report_destinations") or []
     has_unauthorized = any(d.get("authorized") is False for d in report_dests)
 
     if not rua and is_no_mail:
@@ -5228,8 +5270,10 @@ def _build_attack_surface(raw: Dict, record: Optional[str], is_no_mail: bool = F
             "summary": "No reporting configured, so you cannot see who sends as this domain.",
             "detail": "Without an rua= address, receivers send no aggregate reports, so you cannot see which servers send as your domain or whether they pass authentication.",
         }
-    elif raw.get("report_auth_indeterminate"):
-        # Not "protected". Nothing verified these destinations, and the green
+    elif raw.get("report_auth_indeterminate") or (
+            raw.get("report_destinations") is None and not raw.get("record")):
+        # Not "protected". An inherited record whose destinations were not
+        # checked is not verified either (#454). Nothing verified these destinations, and the green
         # card said "Reports go to authorized destinations" on the strength
         # of a check that never ran.
         v4 = {

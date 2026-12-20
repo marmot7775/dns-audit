@@ -547,14 +547,20 @@ def _is_external_destination(dest_domain: str, org_domain: str) -> bool:
     return dest_domain != org_domain and not dest_domain.endswith("." + org_domain)
 
 
-def _check_report_authorization(domain: str, raw_dmarc: Dict, tree_walk_result: Optional[Dict] = None) -> Optional[Dict]:
+def _check_report_authorization(domain: str, raw_dmarc: Dict, tree_walk_result: Optional[Dict] = None,
+                                policy_domain: Optional[str] = None) -> Optional[Dict]:
     """Check whether external DMARC report destinations are authorized.
 
     RFC 9990 S4 (Verifying External Destinations), previously RFC 7489 S7.1:
     when rua/ruf points to an external domain, that domain must publish a TXT
     record at {audited}._report._dmarc.{dest} containing 'v=DMARC1' to
     authorize report delivery. Without this, reports are silently dropped.
+
+    policy_domain is the domain the record was retrieved from, when that is
+    not the audited one: a subdomain inheriting its parent's record is
+    checked against the parent's name (RFC 9990 section 4, #454).
     """
+    domain = (policy_domain or domain).lower().rstrip(".")
     resolver = _get_resolver()
     destinations = []
     issues = []
@@ -6451,11 +6457,25 @@ def run_full_audit(domain: str, dkim_selector: Optional[str] = None,
             # snapshot of raw_dmarc, so report_destinations and
             # report_auth_issues have to be attached first or the card
             # never sees them.
-            if raw_dmarc.get("record") and (raw_dmarc.get("rua") or raw_dmarc.get("ruf")):
+            # An inherited record's destinations are checked against the
+            # domain the policy came from (RFC 9990 section 4, #454).
+            _report_src = raw_dmarc
+            _policy_domain = None
+            if (not raw_dmarc.get("record") and raw_dmarc.get("inherited_record")
+                    and raw_dmarc.get("inherited_from")):
+                _inh_tags: Dict[str, str] = {}
+                for _part in str(raw_dmarc["inherited_record"]).split(";"):
+                    _k, _sep, _v = _part.partition("=")
+                    if _sep:
+                        _inh_tags.setdefault(_k.strip().lower(), _v.strip())
+                _report_src = {"rua": _inh_tags.get("rua"), "ruf": _inh_tags.get("ruf")}
+                _policy_domain = raw_dmarc["inherited_from"]
+            if ((raw_dmarc.get("record") or _policy_domain)
+                    and (_report_src.get("rua") or _report_src.get("ruf"))):
                 try:
                     report_auth = _run_with_timeout(
-                        _check_report_authorization, domain, raw_dmarc,
-                        tree_walk_result, timeout=10,
+                        _check_report_authorization, domain, _report_src,
+                        tree_walk_result, _policy_domain, timeout=10,
                     )
                     if report_auth:
                         raw_dmarc["report_destinations"] = report_auth["report_destinations"]
