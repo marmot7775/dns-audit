@@ -54,7 +54,7 @@
 
         <section class="dbis-section">
             <h2>What running an audit records</h2>
-            <p>Each audit request writes one line to a log file on the server, whether it comes from the web form, the streaming endpoint or a PDF download. The exceptions are requests turned away before anything runs, listed below the next list. That line holds:</p>
+            <p>Each audit request writes one line to a log file on the server, whether it comes from the web form, the streaming endpoint or a PDF download. The exceptions are requests turned away before anything runs, described below the next list. That line holds:</p>
             <ul>
                 <li>the domain you audited, and the time you audited it</li>
                 <li>which set of checks you ran, how long the run took, and how many checks completed</li>
@@ -68,7 +68,7 @@
                 <li>the hostname of the page that linked you here, if your browser sent one. The path and query string are dropped, so a link from a private forum thread records the forum, not the thread.</li>
             </ul>
             <p>A domain refused before the checks start, because it does not exist or its DNS does not answer, still gets a line, so a typo is counted. A repeat answered from memory gets its own line too, marked as such, so it is not counted as a second audit.</p>
-            <p>Requests turned away before anything runs write no line in this log: when the server is busy, when your address has reached the rate limit, or when the domain or DKIM selector is not one that can be looked up. Nothing was audited, and logging each one would let a single client fill the log as fast as it can send requests. The web server's access log, described below, still notes each of these requests with its status code.</p>
+            <p>A request turned away because the server is busy, or because your address has reached the rate limit, gets a line marked refused, with the reason. To keep one client from filling the log, only the first such refusal from an address in any minute gets a line; the rest write no line. Keeping track of that needs your address in the server's memory for one minute, and it is never written to the log. A request whose domain or DKIM selector is not one that can be looked up writes no line in this log. The web server's access log, described below, still notes each of these requests with its status code.</p>
             <p>The domain you type is the whole point of the tool, so it is recorded. If a domain's existence is itself something you would rather keep private, audit it from a copy you run yourself.</p>
             <p>Once a week a copy of this log is downloaded to my own computer and summarized into a private usage report that only I see. It is not published or shared.</p>
         </section>

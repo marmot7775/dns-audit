@@ -9,6 +9,12 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
 
 ## [Unreleased]
 
+### Changed
+- Busy (503) and rate limited (429) refusals now write an audit line,
+  status "refused" with error server_busy or rate_limited, at most one per
+  address and kind a minute, so a flood writes one line a minute rather than
+  one per request. The privacy page says so.
+
 ### Fixed
 - Sendermap 0.1.19: a subdomain with no DMARC record of its own is credited
   with the report addresses of the record receivers would apply (RFC 9989
