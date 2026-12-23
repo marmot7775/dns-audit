@@ -49,6 +49,11 @@ jobs:
       - name: Install scanners
         run: pip install pip-audit bandit
       - name: pip-audit
-        run: pip-audit -r requirements.txt --strict
+        # GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940): Pillow ImageMath divide
+        # overflow on a crafted image. No fixed Pillow exists yet (13.0.0 is
+        # the latest). Pillow is here only through reportlab, which does not
+        # use ImageMath, and the app never opens an image from a visitor.
+        # Remove this ignore when a fixed Pillow is released.
+        run: pip-audit -r requirements.txt --strict --ignore-vuln GHSA-rr9w-vmjp-9cg9
       - name: bandit
         run: bandit -r . -x ./tests -ll
