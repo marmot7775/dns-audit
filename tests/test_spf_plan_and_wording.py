@@ -78,6 +78,14 @@ def test_a_bare_or_uppercase_all_gets_the_critical_row_and_a_record(audit, recor
     assert _values(result) == ["v=spf1 ip4:192.0.2.1 ~all"]
 
 
+def test_a_union_opening_gets_no_exact_closing_record(audit):
+    # Two halves of IPv4 open the record together; spf_close compares single
+    # tokens, so any record it offered would still authorize every sender.
+    result = audit(_zone("v=spf1 ip4:0.0.0.0/1 ip4:128.0.0.0/1 ?all"), D)
+    assert _spf(result)["status"] == "fail"
+    assert not [v for v in _values(result) if v and v.startswith("v=spf1")], _values(result)
+
+
 @pytest.mark.parametrize("record,expected", [
     ("v=spf1 ip4:192.0.2.1 ?all +all", "v=spf1 ip4:192.0.2.1 ~all"),
     ("v=spf1 ip4:192.0.2.1 +all -all", "v=spf1 ip4:192.0.2.1 ~all"),

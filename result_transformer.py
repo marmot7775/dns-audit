@@ -1826,7 +1826,10 @@ def _attach_plan_records(items: List[Dict], check_map: Dict[str, Dict], domain: 
             _open = spf.get("open_terms") or []
             _nested = [o for o in _open if o.get("via")]
             fixed = None
-            if not _nested:
+            # A union opening is several ranges: spf_close compares single
+            # tokens and would leave the remaining ranges open, so the
+            # manual fallback applies instead of an exact record.
+            if not _nested and not any(o.get("union") for o in _open):
                 fixed = plan_records.spf_close(
                     spf["record"], _open[0].get("term") if _open else None)
                 for _o in _open[1:]:
@@ -7359,7 +7362,8 @@ def transform_spf(raw: Dict, has_mx: bool = True) -> Dict:
         "spf_deep": _build_spf_deep_analysis(raw) if record else None,
         "ttl_info": format_ttl(raw.get("ttl")),
         "deliverability": _deliverability,
-        "open_terms": [{"term": o.get("term"), "domain": o.get("domain"), "via": o.get("via")}
+        "open_terms": [{"term": o.get("term"), "domain": o.get("domain"), "via": o.get("via"),
+                        "union": bool(o.get("union"))}
                        for o in _open_terms],
         "all_mechanism": raw.get("all_mechanism"),
     }
