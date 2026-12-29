@@ -4369,7 +4369,10 @@ function _rcRow(e, last) {
             ${e.optional ? '<span class="tag tag-low">Optional</span>' : ''}
         </div>
         <div class="rtc-field"><span class="rtc-label">${e.op === 'file' ? 'URL' : 'Host name'}</span>
-            <code class="rtc-host">${escapeHtml(e.host)}</code></div>
+            <div class="record-block record-block-inset rtc-host-block">
+                <span class="record-text rtc-host">${escapeHtml(e.host)}</span>
+                <button class="copy-btn" aria-label="Copy ${e.op === 'file' ? 'URL' : 'host name'} for step ${e.step}">Copy</button>
+            </div></div>
         ${valueHtml}${current}${warn}${by}${notes}${_rcStepBar(e, last)}
     </li>`;
 }
