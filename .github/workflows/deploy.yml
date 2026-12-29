@@ -1,16 +1,25 @@
-# Deploy to production on every push to main (2026-10-25), so any session,
-# cloud or local, ships by merging a PR that passed the required checks.
+# Deploy to production when the Tests workflow passes on main (2026-12-29),
+# so any session, cloud or local, ships by merging a PR, and a commit that
+# fails tests or the security job on main never reaches the site. Before
+# this, Deploy ran on every push to main without waiting: a stylesheet
+# rewrite merged past the required checks (#498) was live for three days
+# with 155 failing tests. Run this workflow by hand (workflow_dispatch) to
+# deploy main without waiting, for an urgent fix.
 #
 # The key in DEPLOY_SSH_KEY is a forced-command key: the droplet's
 # authorized_keys runs ~/deploy-dns-audit.sh for it whatever command is
 # sent, with no shell, pty or forwarding. The script fast-forwards the
 # checkout to origin/main, installs requirements, restarts dns-auditor and
-# waits for /api/health. This job then checks the live site reports the
-# commit it was triggered by.
+# waits for /api/health. Because the script always takes the tip of main,
+# this job deploys only when the tested commit is still that tip: if a
+# newer commit has landed, it stops and that commit's own Tests run
+# deploys. The job then checks the live site reports the tested commit.
 name: Deploy
 
 on:
-  push:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 
@@ -23,9 +32,30 @@ permissions:
 
 jobs:
   deploy:
+    # Only a passing Tests run for a push to main, or a run started by hand.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
     runs-on: ubuntu-24.04
     steps:
+      - name: Check the tested commit is still the tip of main
+        id: tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          echo "tested $TESTED, main is at $tip"
+          if [ "$TESTED" = "$tip" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "A newer commit is on main. Its own Tests run will deploy." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Run the deploy script on the droplet
+        if: steps.tip.outputs.deploy == 'true'
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
@@ -40,8 +70,11 @@ jobs:
               "$DEPLOY_USER@$DEPLOY_HOST" deploy
 
       - name: Confirm the live site runs this commit
+        if: steps.tip.outputs.deploy == 'true'
+        env:
+          TESTED: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
-          want="${GITHUB_SHA::7}"
+          want="${TESTED::7}"
           for i in $(seq 1 30); do
             got=$(curl -s --max-time 5 https://dns-audit.com/api/health | python3 -c 'import sys,json; print(json.load(sys.stdin).get("version",""))' || true)
             echo "attempt $i: live version ${got:-none}, want $want"
