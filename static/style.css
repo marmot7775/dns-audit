@@ -1177,6 +1177,7 @@ body.showing-results .home-guides {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 1rem;
     padding: 0.75rem 0 0.65rem;
     margin-top: 0.25rem;
 }
@@ -1198,12 +1199,15 @@ body.showing-results .home-guides {
 .banner-actions {
     display: flex;
     gap: 0.5rem;
+    /* The timestamp wraps instead; the button labels stay on one line. */
+    flex-shrink: 0;
 }
 
 .share-btn {
     display: flex;
     align-items: center;
     gap: 0.4rem;
+    white-space: nowrap;
     padding: 0.5rem 0.9rem;
     background: var(--surface);
     border: 1px solid var(--border-strong);
