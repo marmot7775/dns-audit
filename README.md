@@ -112,7 +112,7 @@ DNS cannot list DKIM selectors, so name yours for the best result; an undetected
 
 ## Architecture
 
-Single-page app on FastAPI, dnspython and reportlab, with vanilla JavaScript. No accounts, no cookies and no third-party analytics. The only database is a SQLite table of DNS records seen in past audits, used for change detection and pruned after 90 days. Every merge to main deploys to dns-audit.com.
+Single-page app on FastAPI, dnspython and reportlab, with vanilla JavaScript. No accounts, no cookies and no third-party analytics. The only database is a SQLite table of DNS records seen in past audits, used for change detection and pruned after 90 days. Every merge to main deploys to dns-audit.com once the tests pass on main.
 
 The site header links two sister tools on their own subdomains, the Email Header Decoder and the APRF Report Reader. They are separate apps; dns-audit.com itself only reads DNS.
 

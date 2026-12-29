@@ -10,6 +10,9 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
 ## [Unreleased]
 
 ### Changed
+- Deploy now waits for the Tests workflow to pass on main, where it used to
+  run on the push. A commit that fails tests on main is no longer deployed;
+  `gh workflow run deploy.yml` deploys main without waiting.
 - Sendermap 0.1.21 (from 0.1.19): 34 subprocessor-name proofs re-proved on
   real subprocessor lists; 0.1.20 added `--since` to the command line only.
 - Busy (503) and rate limited (429) refusals now write an audit line,
