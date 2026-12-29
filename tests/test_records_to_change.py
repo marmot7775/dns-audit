@@ -406,12 +406,19 @@ def test_copy_all_lists_every_step_with_its_value_or_its_source(browser, fixture
     ctx.close()
 
 
-def test_each_value_has_its_own_copy_button(browser, fixture_result):  # noqa: F811
+def test_each_host_and_each_value_has_its_own_copy_button(browser, fixture_result):  # noqa: F811
     ctx, pg, errors = _page(browser, "dark", 375)
     _render(pg, fixture_result)
     cs = fixture_result["security_roadmap"]["change_set"]["entries"]
     with_value = [e for e in cs if e["value"] is not None and e["op"] != "delete"]
-    assert pg.locator("#records-to-change .rtc-row .copy-btn").count() == len(with_value)
+    # Every row has a host name to copy; only some have a value.
+    assert pg.locator("#records-to-change .rtc-host-block .copy-btn").count() == len(cs)
+    assert pg.locator("#records-to-change .rtc-row .copy-btn").count() == len(cs) + len(with_value)
+    # The host button copies the host, not the value under it.
+    pg.evaluate("Object.defineProperty(navigator, 'clipboard', {configurable: true, value: "
+                "{writeText: t => { window.__copied = t; return Promise.resolve(); }}})")
+    pg.locator("#records-to-change .rtc-host-block .copy-btn").first.click()
+    assert pg.evaluate("window.__copied") == cs[0]["host"]
     assert not errors, errors
     ctx.close()
 
