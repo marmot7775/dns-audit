@@ -779,6 +779,30 @@ body.showing-results .home-sample {
     color: var(--primary-light);
 }
 
+/* One line on what a selector is, beside the toggle, so the link is not a
+   dead end for someone who has never seen the word. */
+.selector-hint {
+    margin-left: 0.5rem;
+    font-size: var(--font-sm);
+    color: var(--text-secondary);
+}
+
+.selector-hint code {
+    font-family: var(--font-mono);
+    font-size: 0.95em;
+}
+
+.audit-input-section.compact .selector-hint {
+    display: none;
+}
+
+@media (max-width: 480px) {
+    .selector-hint {
+        display: block;
+        margin: 0.25rem 0 0;
+    }
+}
+
 .selector-field {
     display: none;
     margin-top: 0.5rem;
@@ -1153,6 +1177,7 @@ body.showing-results .home-guides {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 1rem;
     padding: 0.75rem 0 0.65rem;
     margin-top: 0.25rem;
 }
@@ -1174,12 +1199,15 @@ body.showing-results .home-guides {
 .banner-actions {
     display: flex;
     gap: 0.5rem;
+    /* The timestamp wraps instead; the button labels stay on one line. */
+    flex-shrink: 0;
 }
 
 .share-btn {
     display: flex;
     align-items: center;
     gap: 0.4rem;
+    white-space: nowrap;
     padding: 0.5rem 0.9rem;
     background: var(--surface);
     border: 1px solid var(--border-strong);
@@ -1712,6 +1740,8 @@ body.showing-results .home-guides {
 }
 
 .rtc-step {
+    /* digits keep their width as counts change */
+    font-variant-numeric: tabular-nums;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -1767,6 +1797,11 @@ body.showing-results .home-guides {
     color: var(--text-primary);
     overflow-wrap: anywhere;
     word-break: break-all;
+}
+
+/* The host name sits in the same block as the value, with its own Copy. */
+.rtc-host-block .rtc-host {
+    font-size: inherit;
 }
 
 .rtc-row .record-block {
@@ -2387,6 +2422,8 @@ h2.tech-heading {
 }
 
 .check-area-count {
+    /* digits keep their width as counts change */
+    font-variant-numeric: tabular-nums;
     font-size: var(--font-sm);
     font-weight: 500;
     color: var(--text-secondary);
@@ -3192,6 +3229,8 @@ h4.result-title,
 }
 
 .se-counter {
+    /* digits keep their width as counts change */
+    font-variant-numeric: tabular-nums;
     display: inline-block;
     font-size: var(--font-xs);
     font-weight: 500;
@@ -5160,6 +5199,8 @@ input[type="search"],
 }
 
 .es-count {
+    /* digits keep their width as counts change */
+    font-variant-numeric: tabular-nums;
     display: inline-flex;
     align-items: center;
     min-height: 32px;
@@ -6594,6 +6635,8 @@ h3.services-sub,
 }
 
 .mw-step-num {
+    /* digits keep their width as counts change */
+    font-variant-numeric: tabular-nums;
     width: 1.6rem;
     height: 1.6rem;
     background: var(--primary-solid);
@@ -7262,6 +7305,8 @@ h3.services-sub,
     background: var(--surface);
 }
 .ttl-value {
+    /* digits keep their width as counts change */
+    font-variant-numeric: tabular-nums;
     font-weight: 500;
     font-family: var(--font-mono);
     white-space: nowrap;
@@ -7317,6 +7362,8 @@ h3.services-sub,
 /* The summary wraps inside its own box when the header runs out of room,
    so the whole sentence stays readable; it never ellipsizes. */
 .cd-header-count {
+    /* digits keep their width as counts change */
+    font-variant-numeric: tabular-nums;
     color: var(--text-tertiary);
     font-size: 0.82em;
     margin-left: auto;
