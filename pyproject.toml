@@ -55,8 +55,7 @@ dev = [
     # and wrong in the document, which only reading the rendered text
     # catches).
     "pypdf>=5.0.0",
-    # Coverage. Not wired into the default pytest run; CI passes --cov and
-    # uploads coverage.xml to Codecov. Locally:
+    # Coverage. Not wired into the default pytest run or CI. Locally:
     #   python3 -m pytest tests/ --cov --cov-report=term-missing
     "pytest-cov>=6.0.0",
     # Linter. Config under [tool.ruff] below.

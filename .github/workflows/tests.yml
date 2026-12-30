@@ -6,17 +6,12 @@ on:
   pull_request:
     branches: [main]
 
-# Default for every job; the test job widens its own for the Codecov OIDC upload.
 permissions:
   contents: read
 
 jobs:
   test:
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      # Codecov upload authenticates with GitHub OIDC, so no token secret.
-      id-token: write
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python
@@ -30,14 +25,7 @@ jobs:
       - name: Install Chromium for the browser tests
         run: python -m playwright install --with-deps chromium
       - name: Run tests
-        run: python -m pytest tests/ -v --cov --cov-report=xml
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
-        with:
-          use_oidc: true
-          files: coverage.xml
-          # A Codecov outage should not block a merge.
-          fail_ci_if_error: false
+        run: python -m pytest tests/ -v
 
   security:
     runs-on: ubuntu-24.04
