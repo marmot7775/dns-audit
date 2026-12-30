@@ -58,8 +58,8 @@ def test_headline_counts_match_the_rows_in_the_list(browser, fixture_result, the
             assert m["byTier"].get(tier, 0) == n, (tier, n, m["byTier"])
         # Every row is counted by some headline part, and none twice.
         assert sum(n for _t, n, _x in m["headline"]) == sum(m["byTier"].values())
-        # The heading over the list says the same words.
-        assert ", ".join(x for _t, _n, x in m["headline"]) == m["heading"]
+        # The heading over the list leaves the counts to the headline.
+        assert m["heading"] == ""
         assert errors == []
     finally:
         ctx.close()

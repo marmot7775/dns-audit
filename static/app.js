@@ -1101,7 +1101,10 @@ function renderResults(data, selector = '') {
     const rm = data.security_roadmap;
     if (rm && rm.items && rm.items.length > 0) {
         prioritySection.style.display = 'block';
-        document.getElementById('priority-summary').textContent = priorityTierSummary(rm);
+        // The headline above already lists these counts as buttons; the
+        // heading repeats them only when the headline has none to show.
+        const headlineCounts = document.querySelector('#executive-summary-slot .es-count[data-plan-tier]');
+        document.getElementById('priority-summary').textContent = headlineCounts ? '' : priorityTierSummary(rm);
         // With a records block, the DNS host's click path moves down to sit
         // directly above it; with none it stays above the plan, as before.
         const recordsBlock = renderChangeSet(rm.change_set, data.dns_host, rm.staged_path);
