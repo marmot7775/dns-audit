@@ -163,7 +163,7 @@ def test_headline_subline_counts_each_tier_the_plan_lists(browser, items, expect
         ctx.close()
 
 
-def test_subline_agrees_with_the_what_to_do_heading(browser, fixture_result):  # noqa: F811
+def test_what_to_do_heading_does_not_repeat_the_headline_counts(browser, fixture_result):  # noqa: F811
     ctx, page, errors = _page(browser, "dark", 1280)
     try:
         _render(page, fixture_result)
@@ -173,7 +173,8 @@ def test_subline_agrees_with_the_what_to_do_heading(browser, fixture_result):  #
             summary: document.getElementById('priority-summary').textContent,
         })""")
         assert m["counts"], "the fixture has rows, so the headline has counts"
-        assert ", ".join(m["counts"]) == m["summary"]
+        # The headline holds the counts, so the heading does not repeat them.
+        assert m["summary"] == ""
         assert errors == []
     finally:
         ctx.close()
