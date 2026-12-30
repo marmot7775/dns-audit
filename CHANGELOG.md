@@ -10,6 +10,8 @@ the docs themselves are in [docs/history](docs/history/README.md). Docs 16,
 ## [Unreleased]
 
 ### Changed
+- CI no longer measures coverage or uploads it to Codecov. Nothing acted on the
+  report. pytest-cov stays for local runs.
 - Deploy now waits for the Tests workflow to pass on main, where it used to
   run on the push. A commit that fails tests on main is no longer deployed;
   `gh workflow run deploy.yml` deploys main without waiting.
